@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import params as P
-from .models import PROFILES, get_profile
+from .models import PROFILES, get_profile, identify
 from .motor import BAUD_CODES, PROTOCOL_CODES, MotorClient, MotorError
 from .protocol import (
     DEFAULT_HOST_ID,
@@ -369,6 +369,21 @@ def api_schema(motor_id: int):
         "can_baudrates": sorted(BAUD_CODES),
         "protocols": sorted(PROTOCOL_CODES),
     }
+
+
+@app.post("/api/motor/{motor_id}/identify")
+async def api_identify(motor_id: int):
+    """制限値を読んで機種を推定する。複数台で機種が混在する場合に使う。"""
+    _require_connection()
+    measured = {}
+    for name, index in (("limit_torque", 0x700B), ("limit_spd", 0x7017), ("limit_cur", 0x7018)):
+        try:
+            measured[name] = await _call(state.client.read_param, motor_id, index)
+        except HTTPException:
+            measured[name] = None
+    result = identify(**measured)
+    result["motor_id"] = motor_id
+    return result
 
 
 @app.get("/api/motor/{motor_id}/info")

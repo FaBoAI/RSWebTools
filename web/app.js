@@ -35,6 +35,8 @@ async function api(path, opts = {}) {
   return payload;
 }
 
+const modelOf = (id) => S.models[id] ?? S.defaultModel;
+
 const fmt = (v, digits = 3) =>
   (v === null || v === undefined || Number.isNaN(v)) ? '–' : Number(v).toFixed(digits);
 
@@ -52,7 +54,13 @@ const S = {
   connected: false,
   armed: false,
   motorId: null,
-  model: 'RS00',
+  // 機種・読み出し値・状態はモータごとに保持する。
+  // 1 つのバスに RS00 と RS06 が混在すると、機種を取り違えたまま切り替えたときに
+  // 角度・速度・トルクの換算が壊れるため。
+  models: {},          // motorId -> 機種キー
+  valuesByMotor: {},   // motorId -> {name: value}
+  telemetry: {},       // motorId -> 最新フィードバック
+  defaultModel: 'RS00',
   schema: null,
   values: {},        // name -> 値 (最後に読んだ値)
   dirty: {},         // name -> 入力中の値
@@ -188,25 +196,70 @@ function renderMotorList() {
   }
   S.motors.forEach((m) => {
     const li = el('li', m.motor_id === S.motorId ? 'sel' : '');
-    li.appendChild(el('span', null, `CAN_ID ${m.motor_id}`));
-    li.appendChild(el('span', 'uid', m.uid ? m.uid.slice(0, 12) : m.detected_by));
+    const left = el('div', 'mleft');
+    left.appendChild(el('b', null, `CAN_ID ${m.motor_id}`));
+    const model = el('span', 'mmodel', modelOf(m.motor_id) + (m.guessed ? ' (推定)' : ''));
+    if (m.guessReason) model.title = m.guessReason;
+    left.appendChild(model);
+    li.appendChild(left);
+
+    const t = S.telemetry[m.motor_id];
+    const right = el('div', 'mright');
+    if (t) {
+      right.appendChild(el('span', `badge${t.mode === 2 ? ' run' : ''}`, t.mode_name));
+      right.appendChild(el('span', 'mangle', `${t.angle.toFixed(2)} rad`));
+      if (t.faults.length) right.appendChild(el('span', 'badge fault', '故障'));
+    } else {
+      right.appendChild(el('span', 'uid', m.uid ? m.uid.slice(0, 10) : m.detected_by));
+    }
+    li.appendChild(right);
     li.onclick = () => selectMotor(m.motor_id);
     ul.appendChild(li);
   });
 }
 
 async function selectMotor(id) {
+  // 切り替え前のモータの値を退避してから移る (戻ったときに読み直さなくて済む)
+  if (S.motorId !== null) S.valuesByMotor[S.motorId] = S.values;
   S.motorId = id;
-  S.values = {};
+  S.values = S.valuesByMotor[id] ?? {};
   S.dirty = {};
-  S.motorMode = null;
+  S.motorMode = S.telemetry[id]?.mode ?? null;
+  const model = modelOf(id);
+  $('modelSelect').value = model;
   renderMotorList();
-  await api(`/api/motor/${id}/model`, { method: 'POST', body: { model: S.model } });
+  await api(`/api/motor/${id}/model`, { method: 'POST', body: { model } });
   S.schema = await api(`/api/motor/${id}/schema`);
   renderRunModes();
   renderMotionGrid();
   renderParams();
   updateEnabled();
+}
+
+/**
+ * 検出した各モータの制限値を読んで機種を推定する。
+ * 1 つのバスに機種が混在していても、それぞれ正しいスケーリングで扱えるようにする。
+ */
+async function identifyAll() {
+  for (const m of S.motors) {
+    try {
+      const r = await api(`/api/motor/${m.motor_id}/identify`, { method: 'POST' });
+      if (r.best) {
+        S.models[m.motor_id] = r.best.key;
+        // 選択していないモータの機種もサーバへ伝える。
+        // サーバは motor_models を見て全機体のフィードバックを復号するため、
+        // 未選択機体の機種が欠けていると角度・速度・トルクがずれる。
+        await api(`/api/motor/${m.motor_id}/model`, { method: 'POST', body: { model: r.best.key } });
+        m.guessed = !r.confident;
+        m.guessReason = `${r.best.reason}${r.confident ? '' : ' (候補: '
+          + r.candidates.map((c) => c.key).join(', ') + ')'}`;
+      }
+    } catch {
+      m.guessed = true;
+      m.guessReason = '制限値を読めなかったため推定できません';
+    }
+  }
+  renderMotorList();
 }
 
 // =========================================================================
@@ -513,6 +566,9 @@ function toggleStream() {
 // テレメトリ / ログ
 // =========================================================================
 function renderTelemetry(d) {
+  // 複数台を同時に監視できるよう、選択中でない機体の状態も保持して一覧に出す
+  S.telemetry[d.motor_id] = d;
+  if (S.motors.some((m) => m.motor_id === d.motor_id)) renderMotorList();
   if (S.motorId !== null && d.motor_id !== S.motorId) return;
   S.motorMode = d.mode;
   renderModeWarning();
@@ -606,8 +662,10 @@ function wire() {
       S.motors = d.motors;
       renderMotorList();
       if (d.motors.length) {
+        await identifyAll();
         await selectMotor(d.motors[0].motor_id);
-        toast(`${d.motors.length} 台のモータを検出しました`, 'ok');
+        const models = S.motors.map((m) => `${m.motor_id}:${modelOf(m.motor_id)}`).join(', ');
+        toast(`${d.motors.length} 台を検出しました (${models})`, 'ok');
       } else {
         toast('モータが見つかりません。電源・結線・終端抵抗・CAN ボーレートを確認してください。', 'warn');
       }
@@ -617,9 +675,13 @@ function wire() {
   };
 
   $('modelSelect').onchange = async () => {
-    S.model = $('modelSelect').value;
-    if (S.motorId !== null) await selectMotor(S.motorId);
-    toast(`機種を ${S.model} に設定しました`);
+    const model = $('modelSelect').value;
+    if (S.motorId === null) { S.defaultModel = model; return; }
+    // 選択中のモータだけに適用する (他機体の設定を巻き込まない)
+    S.models[S.motorId] = model;
+    S.motors = S.motors.map((m) => (m.motor_id === S.motorId ? { ...m, guessed: false } : m));
+    await selectMotor(S.motorId);
+    toast(`CAN_ID ${S.motorId} の機種を ${model} に設定しました`);
   };
 
   $('readAllBtn').onclick = readAll;
@@ -635,12 +697,12 @@ function wire() {
 
   $('exportBtn').onclick = () => {
     const blob = new Blob([JSON.stringify({
-      motor_id: S.motorId, model: S.model, values: S.values,
+      motor_id: S.motorId, model: modelOf(S.motorId), values: S.values,
       exported_at: new Date().toISOString(),
     }, null, 2)], { type: 'application/json' });
     const a = el('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `robstride_${S.model}_id${S.motorId}.json`;
+    a.download = `robstride_${modelOf(S.motorId)}_id${S.motorId}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -696,7 +758,7 @@ function wire() {
       dl.innerHTML = '';
       const rows = [
         ['CAN_ID', d.motor_id],
-        ['機種 (UI 設定)', d.model || '未設定'],
+        ['機種 (UI 設定)', modelOf(S.motorId)],
         ['MCU 固有 ID', d.device ? d.device.uid : '取得できません'],
         ['応答 ID', d.device ? d.device.raw_id : '—'],
         ['ファームウェア', d.version ? d.version.version : '取得できません'],
@@ -832,7 +894,7 @@ async function motorAction(path, body, okMsg) {
     o.value = m.key;
     sel.appendChild(o);
   });
-  sel.value = S.model;
+  sel.value = S.defaultModel;
 
   const st = await api('/api/status');
   applyStatus(st);

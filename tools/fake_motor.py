@@ -59,8 +59,15 @@ DEFAULTS = {
 class FakeMotor:
     def __init__(self, motor_id: int, model: str = "RS00"):
         self.id = motor_id
+        self.model = get_profile(model).key
         self.profile = get_profile(model)
         self.params = dict(DEFAULTS)
+        # 制限値は機種の上限に合わせる (出荷時の実機がそうなっている)。
+        # これにより UI 側の機種自動推定も実機同様に検証できる。
+        self.params[0x700B] = self.profile.t_max
+        self.params[0x7017] = self.profile.v_max
+        if self.profile.i_max is not None:
+            self.params[0x7018] = self.profile.i_max
         self.uid = bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, motor_id])
         self.mode = 0          # 0=Reset 1=Cali 2=Run
         self.faults = 0
@@ -209,17 +216,28 @@ class FakeMotor:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ids", default="1", help="カンマ区切りの CAN_ID (既定: 1)")
-    ap.add_argument("--model", default="RS00")
+    ap.add_argument("--ids", default="1",
+                    help="カンマ区切りの CAN_ID。機種を混在させる場合は "
+                         "'1:RS00,5:RS06' のように ID:機種 で指定する")
+    ap.add_argument("--model", default="RS00", help="機種を省略した ID に使う既定機種")
     args = ap.parse_args()
 
-    motors = [FakeMotor(int(x), args.model) for x in args.ids.split(",")]
+    motors = []
+    for spec in args.ids.split(","):
+        spec = spec.strip()
+        if ":" in spec:
+            mid, model = spec.split(":", 1)
+        else:
+            mid, model = spec, args.model
+        motors.append(FakeMotor(int(mid), model.strip()))
     master, slave = pty.openpty()
     os.set_blocking(master, False)
     name = os.ttyname(slave)
 
-    print(f"仮想 RobStride ({args.model}) を起動しました")
-    print(f"  CAN_ID: {', '.join(str(m.id) for m in motors)}")
+    print("仮想 RobStride を起動しました")
+    for m in motors:
+        print(f"  CAN_ID {m.id}: {m.model} "
+              f"(トルク上限 {m.profile.t_max}Nm / 速度 ±{m.profile.v_max}rad/s)")
     print(f"  ポート: {name}")
     print(f"\nWeb UI のシリアルポート欄に上のパスを入力して接続してください。")
     print("Ctrl-C で終了\n", flush=True)

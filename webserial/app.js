@@ -2,8 +2,8 @@
 // バックエンドを介さずブラウザから直接 USB-CAN を叩く。
 
 import {
-  COMM_NAMES, decodeFaultFrame, decodeFeedback, getProfile, hex, looksLikeFrame,
-  schemaFor, PARAMS_BY_NAME,
+  COMM_NAMES, decodeFaultFrame, decodeFeedback, getProfile, hex, identifyModel,
+  looksLikeFrame, schemaFor, PARAMS_BY_NAME,
 } from './protocol.js';
 import {
   BAUD_CODES, DEFAULT_BAUDRATE, MotorClient, PROTOCOL_CODES, SUPPORTED_BAUDRATES,
@@ -18,6 +18,7 @@ const el = (tag, cls, text) => {
   if (text !== undefined) n.textContent = text;
   return n;
 };
+const modelOf = (id) => S.models[id] ?? S.defaultModel;
 const isMacOS = () => /Mac/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');
 const fmt = (v, d = 3) => (v === null || v === undefined || Number.isNaN(v) ? '–' : Number(v).toFixed(d));
 const parseHex = (s) => {
@@ -46,7 +47,13 @@ const S = {
   connected: false,
   armed: false,
   motorId: null,
-  model: 'RS00',
+  // 機種・読み出し値・状態はモータごとに保持する。
+  // 1 つのバスに RS00 と RS06 が混在すると、機種を取り違えたまま切り替えたときに
+  // 角度・速度・トルクの換算が壊れるため。
+  models: {},          // motorId -> 機種キー
+  valuesByMotor: {},   // motorId -> {name: value}
+  telemetry: {},       // motorId -> 最新フィードバック
+  defaultModel: 'RS00',
   schema: null,
   values: {},
   dirty: {},
@@ -139,6 +146,9 @@ function appendLog(t, dir, id, typeName, data) {
 }
 
 function renderTelemetry(d) {
+  // 複数台を同時に監視できるよう、選択中でない機体の状態も保持して一覧に出す
+  S.telemetry[d.motorId] = d;
+  if (S.motors.some((m) => m.motorId === d.motorId)) renderMotorList();
   if (S.motorId !== null && d.motorId !== S.motorId) return;
   S.motorMode = d.mode;
   renderModeWarning();
@@ -163,25 +173,78 @@ function renderMotorList() {
   if (!S.motors.length) { ul.appendChild(el('li', 'empty', '未検出')); return; }
   S.motors.forEach((m) => {
     const li = el('li', m.motorId === S.motorId ? 'sel' : '');
-    li.appendChild(el('span', null, `CAN_ID ${m.motorId}`));
-    li.appendChild(el('span', 'uid', m.uid ? m.uid.slice(0, 12) : m.detectedBy));
+    const left = el('div', 'mleft');
+    left.appendChild(el('b', null, `CAN_ID ${m.motorId}`));
+    const model = el('span', 'mmodel', modelOf(m.motorId) + (m.guessed ? ' (推定)' : ''));
+    if (m.guessReason) model.title = m.guessReason;
+    left.appendChild(model);
+    li.appendChild(left);
+
+    const t = S.telemetry[m.motorId];
+    const right = el('div', 'mright');
+    if (t) {
+      const badge = el('span', `badge${t.mode === 2 ? ' run' : ''}`, t.modeName);
+      right.appendChild(badge);
+      right.appendChild(el('span', 'mangle', `${t.angle.toFixed(2)} rad`));
+      if (t.faults.length) right.appendChild(el('span', 'badge fault', '故障'));
+    } else {
+      right.appendChild(el('span', 'uid', m.uid ? m.uid.slice(0, 10) : m.detectedBy));
+    }
+    li.appendChild(right);
     li.onclick = () => selectMotor(m.motorId);
     ul.appendChild(li);
   });
 }
 
 function selectMotor(id) {
+  // 切り替え前のモータの値を退避してから移る (戻ったときに読み直さなくて済む)
+  if (S.motorId !== null) S.valuesByMotor[S.motorId] = S.values;
   S.motorId = id;
-  S.values = {};
+  S.values = S.valuesByMotor[id] ?? {};
   S.dirty = {};
-  S.motorMode = null;
-  client.setModel(id, S.model);
-  S.schema = { profile: getProfile(S.model), params: schemaFor(getProfile(S.model)) };
+  S.motorMode = S.telemetry[id]?.mode ?? null;
+  const model = modelOf(id);
+  client.setModel(id, model);
+  $('modelSelect').value = model;
+  const pr = getProfile(model);
+  S.schema = { profile: pr, params: schemaFor(pr) };
   renderMotorList();
   renderRunModes();
   renderMotionGrid();
   renderParams();
   updateEnabled();
+}
+
+/**
+ * 検出した各モータの制限値を読んで機種を推定する。
+ * 1 つのバスに機種が混在していても、それぞれ正しいスケーリングで扱えるようにする。
+ * 利用者が制限値を下げていると推定できないので、その場合は既定機種のままにする。
+ */
+async function identifyAll() {
+  for (const m of S.motors) {
+    try {
+      const measured = {
+        limit_torque: await client.readParam(m.motorId, 0x700b),
+        limit_spd: await client.readParam(m.motorId, 0x7017),
+        limit_cur: await client.readParam(m.motorId, 0x7018),
+      };
+      const r = identifyModel(measured);
+      if (r.best) {
+        S.models[m.motorId] = r.best.key;
+        // 選択していないモータの機種もクライアントへ登録する。
+        // 受信フィードバックの復号は motorModels を見るため、欠けているとずれる。
+        client.setModel(m.motorId, r.best.key);
+        m.guessed = !r.confident;
+        m.guessReason = `${r.best.reason}${r.confident ? '' : ' (候補: '
+          + r.candidates.map((c) => c.key).join(', ') + ')'}`;
+      }
+    } catch {
+      // 読めない個体はスキップ。既定機種のまま利用者が選ぶ。
+      m.guessed = true;
+      m.guessReason = '制限値を読めなかったため推定できません';
+    }
+  }
+  renderMotorList();
 }
 
 // =========================================================================
@@ -537,8 +600,10 @@ function wire() {
         { onProgress: (d, t) => progress('scanProgress', d, t) });
       renderMotorList();
       if (S.motors.length) {
+        await identifyAll();
         selectMotor(S.motors[0].motorId);
-        toast(`${S.motors.length} 台のモータを検出しました`, 'ok');
+        const models = S.motors.map((m) => `${m.motorId}:${modelOf(m.motorId)}`).join(', ');
+        toast(`${S.motors.length} 台を検出しました (${models})`, 'ok');
       } else {
         toast('モータが見つかりません。モータの電源・CAN H/L の結線・終端抵抗を確認してください。'
           + (isMacOS() ? ' macOS では WCH 公式ドライバが必要です (左の案内を参照)。' : ''), 'warn');
@@ -550,9 +615,13 @@ function wire() {
   };
 
   $('modelSelect').onchange = () => {
-    S.model = $('modelSelect').value;
-    if (S.motorId !== null) selectMotor(S.motorId);
-    toast(`機種を ${S.model} に設定しました`);
+    const model = $('modelSelect').value;
+    if (S.motorId === null) { S.defaultModel = model; return; }
+    // 選択中のモータだけに適用する (他機体の設定を巻き込まない)
+    S.models[S.motorId] = model;
+    S.motors = S.motors.map((m) => (m.motorId === S.motorId ? { ...m, guessed: false } : m));
+    selectMotor(S.motorId);
+    toast(`CAN_ID ${S.motorId} の機種を ${model} に設定しました`);
   };
 
   $('readAllBtn').onclick = readAll;
@@ -566,12 +635,12 @@ function wire() {
 
   $('exportBtn').onclick = () => {
     const blob = new Blob([JSON.stringify({
-      motor_id: S.motorId, model: S.model, values: S.values,
+      motor_id: S.motorId, model: modelOf(S.motorId), values: S.values,
       exported_at: new Date().toISOString(),
     }, null, 2)], { type: 'application/json' });
     const a = el('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `robstride_${S.model}_id${S.motorId}.json`;
+    a.download = `robstride_${modelOf(S.motorId)}_id${S.motorId}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -624,7 +693,7 @@ function wire() {
     const dl = $('deviceInfo');
     dl.innerHTML = '';
     [['CAN_ID', S.motorId],
-     ['機種 (UI 設定)', S.model],
+     ['機種 (UI 設定)', modelOf(S.motorId)],
      ['MCU 固有 ID', info ? info.uid : '取得できません'],
      ['応答 ID', info ? info.rawId : '—'],
      ['ファームウェア', ver ? ver.version : '取得できません']].forEach(([k, v]) => {
@@ -763,7 +832,7 @@ async function motorAction(fn, okMsg) {
     o.value = m.key;
     sel.appendChild(o);
   });
-  sel.value = S.model;
+  sel.value = S.defaultModel;
 
   const cb = $('canBaudSelect');
   Object.keys(BAUD_CODES).map(Number).sort((a, x) => x - a).forEach((v) => {

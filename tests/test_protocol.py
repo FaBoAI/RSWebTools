@@ -269,3 +269,62 @@ def test_looks_like_frame_rejects_non_frames():
     assert not looks_like_frame(bytes(17))                       # 末尾が CRLF でない
     assert not looks_like_frame(bytes(6) + bytes([7]) + bytes(8) + b"\r\n")  # DLC != 8
     assert looks_like_frame(MANUAL_FRAME)                        # 正常フレームも当然 True
+
+
+# ---------------------------------------------------------------------------
+# 制限値からの機種推定
+# ---------------------------------------------------------------------------
+
+def test_identify_real_rs00():
+    """実機 RS00 から読んだ値 (T14 / V33 / I16) を RS00 と推定できること。"""
+    from backend.models import identify
+    r = identify(limit_torque=14.0, limit_spd=33.0, limit_cur=16.0)
+    assert r["best"]["key"] == "RS00"
+    assert r["confident"] is True
+    assert r["best"]["exact"] is True
+
+
+def test_identify_real_rs06():
+    """実機 RS06 から読んだ値 (T36 / V10 / I57) を RS06 と推定できること。
+
+    RS00〜RS02 と RS05 は T_MAX が 36 未満なので確実に除外される。
+    """
+    from backend.models import identify
+    r = identify(limit_torque=36.0, limit_spd=10.0, limit_cur=57.0)
+    keys = [c["key"] for c in r["candidates"]]
+    assert r["best"]["key"] == "RS06"
+    assert "RS00" not in keys and "RS01" not in keys and "RS05" not in keys
+    # T_MAX がより大きい RS03/RS04 は矛盾しないので候補には残る
+    assert "RS03" in keys and "RS04" in keys
+
+
+def test_identify_excludes_models_below_limit_torque():
+    """limit_torque は T_MAX を超えて設定できないので、超える機種は除外される。"""
+    from backend.models import identify
+    keys = [c["key"] for c in identify(limit_torque=100.0)["candidates"]]
+    assert keys == ["RS04"]          # T_MAX 120 のみ
+
+
+def test_identify_not_confident_when_ambiguous():
+    """完全一致が無い (利用者が制限値を下げている) ときは確定扱いしない。"""
+    from backend.models import identify
+    r = identify(limit_torque=5.0)
+    assert r["confident"] is False
+    assert r["best"]["exact"] is False
+    # 5.0 を設定できる機種はすべて候補
+    assert len(r["candidates"]) == len(PROFILES)
+
+
+def test_identify_with_no_measurements_returns_all():
+    from backend.models import identify
+    r = identify()
+    assert len(r["candidates"]) == len(PROFILES)
+    assert r["confident"] is False
+
+
+def test_identify_uses_speed_to_narrow():
+    """速度制限でも絞り込める (RS04 は V_MAX 15 なので 40rad/s は不可能)。"""
+    from backend.models import identify
+    keys = [c["key"] for c in identify(limit_spd=40.0)["candidates"]]
+    assert "RS04" not in keys and "RS03" not in keys
+    assert "RS01" in keys and "RS06" in keys

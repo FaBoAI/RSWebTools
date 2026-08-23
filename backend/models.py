@@ -84,3 +84,69 @@ DEFAULT_PROFILE = "RS02"
 
 def get_profile(key: Optional[str]) -> MotorProfile:
     return PROFILES.get((key or "").upper(), PROFILES[DEFAULT_PROFILE])
+
+
+# --------------------------------------------------------------------------
+# 実機から読んだ制限値による機種推定
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ModelGuess:
+    key: str
+    label: str
+    exact: bool        # limit_torque が T_MAX と完全一致
+    reason: str
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def identify(limit_torque: Optional[float] = None,
+             limit_spd: Optional[float] = None,
+             limit_cur: Optional[float] = None,
+             tol: float = 1e-3) -> Dict[str, object]:
+    """モータから読んだ制限値から機種を推定する。
+
+    ``limit_torque`` は機種の T_MAX を超えて設定できないため、
+    **T_MAX より大きい制限値を持つ機種は確実に除外できる**。
+    さらに出荷時の limit_torque は T_MAX と一致していることが多く
+    (実機の RS00 は 14.0 = T_MAX、RS06 は 36.0 = T_MAX)、
+    完全一致した機種を第一候補とする。
+
+    ただし利用者が limit_torque を下げている場合は一致しないため、
+    これはあくまで**推定**であり確定ではない。UI では候補として提示し、
+    最終的な選択は利用者に委ねること。
+    """
+    candidates = []
+    for pr in PROFILES.values():
+        if limit_torque is not None and limit_torque > pr.t_max + tol:
+            continue          # T_MAX を超える制限値は設定できない -> 除外
+        if limit_spd is not None and limit_spd > pr.v_max + tol:
+            continue
+        if limit_cur is not None and pr.i_max is not None and limit_cur > pr.i_max + tol:
+            continue
+
+        exact = limit_torque is not None and abs(limit_torque - pr.t_max) <= tol
+        reasons = []
+        if exact:
+            reasons.append(f"limit_torque {limit_torque} が T_MAX と一致")
+        if limit_spd is not None and abs(limit_spd - pr.v_max) <= tol:
+            reasons.append(f"limit_spd {limit_spd} が V_MAX と一致")
+        if limit_cur is not None and pr.i_max is not None and abs(limit_cur - pr.i_max) <= tol:
+            reasons.append(f"limit_cur {limit_cur} が i_max と一致")
+        candidates.append(ModelGuess(
+            key=pr.key, label=pr.label, exact=exact,
+            reason=" / ".join(reasons) or "制限値と矛盾しない",
+        ))
+
+    # 完全一致を優先し、その中では T_MAX が小さい (=より限定的な) 機種を先に
+    candidates.sort(key=lambda g: (not g.exact, PROFILES[g.key].t_max))
+    best = candidates[0] if candidates else None
+    return {
+        "candidates": [c.as_dict() for c in candidates],
+        "best": best.as_dict() if best else None,
+        "confident": bool(best and best.exact
+                          and sum(1 for c in candidates if c.exact) == 1),
+        "measured": {"limit_torque": limit_torque, "limit_spd": limit_spd,
+                     "limit_cur": limit_cur},
+    }

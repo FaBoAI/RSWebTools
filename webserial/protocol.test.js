@@ -215,3 +215,42 @@ test('全機種のレンジが整合している', () => {
 test('未知の機種は既定プロファイルにフォールバックする', () => {
   assert.equal(getProfile('RS99').key, getProfile(null).key);
 });
+
+// ---------------------------------------------------------------------------
+// 制限値からの機種推定 (Python 側 test_identify_* と対になる)
+// ---------------------------------------------------------------------------
+
+test('実機 RS00 の制限値から RS00 と推定できる', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  const r = identifyModel({ limit_torque: 14.0, limit_spd: 33.0, limit_cur: 16.0 });
+  assert.equal(r.best.key, 'RS00');
+  assert.equal(r.confident, true);
+});
+
+test('実機 RS06 の制限値から RS06 と推定できる', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  const r = identifyModel({ limit_torque: 36.0, limit_spd: 10.0, limit_cur: 57.0 });
+  const keys = r.candidates.map((c) => c.key);
+  assert.equal(r.best.key, 'RS06');
+  assert.ok(!keys.includes('RS00') && !keys.includes('RS01') && !keys.includes('RS05'));
+  assert.ok(keys.includes('RS03') && keys.includes('RS04'));
+});
+
+test('T_MAX を超える機種は除外される', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  assert.deepEqual(identifyModel({ limit_torque: 100.0 }).candidates.map((c) => c.key), ['RS04']);
+});
+
+test('完全一致が無いときは確定扱いしない', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  const r = identifyModel({ limit_torque: 5.0 });
+  assert.equal(r.confident, false);
+  assert.equal(r.best.exact, false);
+});
+
+test('速度制限でも絞り込める', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  const keys = identifyModel({ limit_spd: 40.0 }).candidates.map((c) => c.key);
+  assert.ok(!keys.includes('RS03') && !keys.includes('RS04'));
+  assert.ok(keys.includes('RS01') && keys.includes('RS06'));
+});

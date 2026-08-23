@@ -303,3 +303,48 @@ export function schemaFor(pr) {
 
 export const PARAMS_BY_NAME = Object.fromEntries(PARAMS.map((p) => [p.name, p]));
 export const PARAMS_BY_INDEX = Object.fromEntries(PARAMS.map((p) => [p.index, p]));
+
+
+// --------------------------------------------------------------------------
+// 実機から読んだ制限値による機種推定 (backend/models.py の identify と同じ規則)
+// --------------------------------------------------------------------------
+
+/**
+ * limit_torque は機種の T_MAX を超えて設定できないため、T_MAX より大きい
+ * 制限値を持つ機種は確実に除外できる。出荷時は T_MAX と一致していることが
+ * 多いので、完全一致した機種を第一候補とする。
+ * ただし利用者が制限値を下げている場合は一致しないため、あくまで推定。
+ */
+export function identifyModel({ limit_torque = null, limit_spd = null, limit_cur = null } = {},
+                              tol = 1e-3) {
+  const candidates = [];
+  for (const pr of Object.values(PROFILES)) {
+    if (limit_torque !== null && limit_torque > pr.t_max + tol) continue;
+    if (limit_spd !== null && limit_spd > pr.v_max + tol) continue;
+    if (limit_cur !== null && pr.i_max !== null && limit_cur > pr.i_max + tol) continue;
+
+    const exact = limit_torque !== null && Math.abs(limit_torque - pr.t_max) <= tol;
+    const reasons = [];
+    if (exact) reasons.push(`limit_torque ${limit_torque} が T_MAX と一致`);
+    if (limit_spd !== null && Math.abs(limit_spd - pr.v_max) <= tol) {
+      reasons.push(`limit_spd ${limit_spd} が V_MAX と一致`);
+    }
+    if (limit_cur !== null && pr.i_max !== null && Math.abs(limit_cur - pr.i_max) <= tol) {
+      reasons.push(`limit_cur ${limit_cur} が i_max と一致`);
+    }
+    candidates.push({
+      key: pr.key, label: pr.label, exact,
+      reason: reasons.join(' / ') || '制限値と矛盾しない',
+    });
+  }
+  candidates.sort((a, b) => (a.exact === b.exact
+    ? PROFILES[a.key].t_max - PROFILES[b.key].t_max
+    : (a.exact ? -1 : 1)));
+  const best = candidates[0] ?? null;
+  return {
+    candidates,
+    best,
+    confident: Boolean(best && best.exact && candidates.filter((c) => c.exact).length === 1),
+    measured: { limit_torque, limit_spd, limit_cur },
+  };
+}

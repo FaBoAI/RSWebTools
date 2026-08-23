@@ -218,3 +218,12 @@ tr:last-child td{border-bottom:none}
 }
 .driver-note a{color:var(--accent)}
 .driver-note code{background:#0000004d; padding:1px 4px; border-radius:3px; font-size:11px}
+
+/* 複数台のモータ一覧 */
+.motor-list li{align-items:center}
+.mleft{display:flex; flex-direction:column; gap:1px; min-width:0}
+.mleft b{font-size:12.5px; font-weight:600}
+.mmodel{font-size:10.5px; color:var(--fg-mute)}
+.mright{display:flex; align-items:center; gap:5px; flex-shrink:0}
+.mright .badge{font-size:10px; padding:2px 7px}
+.mangle{font-family:ui-monospace,Menlo,monospace; font-size:10.5px; color:var(--fg-dim)}
