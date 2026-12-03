@@ -9,6 +9,9 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  # deploy-pages v4 以降は成果物の参照に actions: read が必要 (リリースノートに明記)。
+  # 無いと「No artifacts named "github-pages" were found」で失敗する。
+  actions: read
 
 concurrency:
   group: pages
@@ -21,15 +24,16 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
+          package-manager-cache: false
       - name: プロトコル層のテスト
         run: node --test webserial/*.test.js
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: webserial
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
