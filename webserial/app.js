@@ -5,12 +5,14 @@ import {
   COMM_NAMES, decodeFaultFrame, decodeFeedback, getProfile, hex, identifyModel, isVersionFrame,
   looksLikeFrame, schemaFor, PARAMS_BY_NAME,
 } from './protocol.js';
-import { OtaAborted, checkFirmware, compareVersions } from './firmware.js';
+import {
+  OtaAborted, checkFirmware, compareVersions, firmwareFamily, latestFor, sha256Hex,
+} from './firmware.js';
 import {
   BAUD_CODES, DEFAULT_BAUDRATE, MotorClient, PROTOCOL_CODES, SUPPORTED_BAUDRATES,
   WebSerialTransport, isSupported,
 } from './robstride.js';
-import { GROUP_LABELS, PROFILES, RUN_MODE_CHOICES } from './tables.js';
+import { FIRMWARE_CATALOG, GROUP_LABELS, PROFILES, RUN_MODE_CHOICES } from './tables.js';
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -198,7 +200,15 @@ function renderMotorList() {
     const model = el('span', 'mmodel', modelOf(m.motorId) + (m.guessed ? ' (推定)' : ''));
     if (m.guessReason) model.title = m.guessReason;
     left.appendChild(model);
-    if (S.versions[m.motorId]) left.appendChild(el('span', 'mver', `FW ${S.versions[m.motorId]}`));
+    if (S.versions[m.motorId]) {
+      const cur = S.versions[m.motorId];
+      const latest = latestFor(firmwareFamily(cur));
+      const outdated = latest && compareVersions(cur, latest.version) === -1;
+      const ver = el('span', `mver${outdated ? ' outdated' : ''}`,
+        `FW ${cur}${outdated ? ` → ${latest.version} あり` : ''}`);
+      if (outdated) ver.title = `${FIRMWARE_CATALOG.checked_at} 時点の最新は ${latest.filename}`;
+      left.appendChild(ver);
+    }
     li.appendChild(left);
 
     const t = S.telemetry[m.motorId];
@@ -250,7 +260,7 @@ async function identifyAll() {
         limit_spd: await client.readParam(m.motorId, 0x7017),
         limit_cur: await client.readParam(m.motorId, 0x7018),
       };
-      const r = identifyModel(measured);
+      const r = identifyModel(measured, S.versions[m.motorId] ?? null);
       if (r.best) {
         S.models[m.motorId] = r.best.key;
         // 選択していないモータの機種もクライアントへ登録する。
@@ -294,13 +304,64 @@ const OTA_STATE_LABELS = {
 
 const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
 
+/** 入手先 (公式リリース) のリンクをカタログから設定する */
+function renderFirmwareSource() {
+  const c = FIRMWARE_CATALOG;
+  const link = $('fwReleaseLink');
+  link.href = c.release_url;
+  link.textContent = c.release;
+  $('fwReleaseNote').textContent = `(${c.checked_at} 時点の最新)`;
+  $('fwLatestDate').textContent = c.checked_at;
+  if (c.changelog_url) {
+    $('fwChangelogLink').href = c.changelog_url;
+    $('fwChangelogLink').hidden = false;
+  }
+}
+
+function renderLatest() {
+  const id = S.motorId;
+  const dd = $('fwLatest');
+  const status = $('fwLatestStatus');
+  dd.innerHTML = '';
+  status.hidden = true;
+  if (id === null) { dd.textContent = '–'; return; }
+  const model = modelOf(id);
+  const latest = latestFor(model);
+  if (!latest) { dd.textContent = `${model} は一覧にありません`; return; }
+  const a = el('a', null, `${latest.version}`);
+  a.href = latest.url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.title = `${latest.filename} (SHA-256 ${latest.sha256})`;
+  dd.appendChild(a);
+  dd.appendChild(el('span', 'mver', ` ${latest.filename}`));
+
+  const cur = S.versions[id];
+  if (!cur) return;
+  const fam = firmwareFamily(cur);
+  status.hidden = false;
+  if (fam && fam !== model) {
+    status.className = 'fw-latest-status mismatch';
+    status.textContent = `モータは ${fam} 系のファームウェア (${cur}) で動いています。機種設定 (${model}) を確認してください`;
+  } else if (compareVersions(cur, latest.version) === -1) {
+    status.className = 'fw-latest-status update';
+    status.textContent = `更新があります: ${cur} → ${latest.version}`;
+  } else {
+    status.className = 'fw-latest-status current';
+    status.textContent = `${FIRMWARE_CATALOG.checked_at} 時点の最新です`;
+  }
+}
+
 function renderFirmware() {
   const id = S.motorId;
   $('fwCurrent').textContent = id !== null ? (S.versions[id] ?? '未取得') : '–';
-  $('fwModel').textContent = id !== null ? modelOf(id) : '–';
+  const sel = S.motors.find((m) => m.motorId === id);
+  $('fwModel').textContent = id !== null ? modelOf(id) + (sel?.guessed ? ' (推定)' : '') : '–';
+  $('fwModel').title = sel?.guessed && sel.guessReason ? sel.guessReason : '';
+  renderLatest();
   // 機種や版数が変わったら選択済みファイルを検査し直す
   if (S.fw && id !== null) {
-    S.fw.check = checkFirmware(S.fw.name, S.fw.data, modelOf(id), S.versions[id] ?? null);
+    S.fw.check = checkFirmware(S.fw.name, S.fw.data, modelOf(id), S.versions[id] ?? null, S.fw.sha256);
   }
   renderFirmwareCheck();
 }
@@ -321,10 +382,17 @@ function renderFirmwareCheck() {
     dl.appendChild(el('dd', null, v));
   });
   box.appendChild(dl);
-  if (c.ok && !c.warnings.length) box.appendChild(el('div', null, '書き込めます'));
+  // 書き込みは機種設定に依存するので、推定のままなら機体の表示で確かめてもらう
+  const sel = S.motors.find((m) => m.motorId === S.motorId);
+  const guessWarn = sel?.guessed
+    ? `機種 (${modelOf(S.motorId)}) は推定です。機体の表示で機種を確かめ、違えば機種設定を直してから書き込んでください`
+    : null;
+  if (c.ok && !c.warnings.length && !guessWarn) box.appendChild(el('div', null, '書き込めます'));
   const ul = el('ul');
   c.errors.forEach((e) => ul.appendChild(el('li', null, e)));
   c.warnings.forEach((w) => ul.appendChild(el('li', 'warn-item', w)));
+  if (guessWarn) ul.appendChild(el('li', 'warn-item', guessWarn));
+  c.notes.forEach((n) => ul.appendChild(el('li', 'note-item', n)));
   if (ul.children.length) box.appendChild(ul);
 }
 
@@ -774,8 +842,8 @@ function wire() {
         { onProgress: (d, t) => progress('scanProgress', d, t) });
       renderMotorList();
       if (S.motors.length) {
+        await readVersions();     // 版数 (= 動いているファームウェアの機種系統) を先に読む
         await identifyAll();
-        await readVersions();
         selectMotor(S.motors[0].motorId);
         const models = S.motors.map((m) => `${m.motorId}:${modelOf(m.motorId)}`).join(', ');
         toast(`${S.motors.length} 台を検出しました (${models})`, 'ok');
@@ -876,7 +944,9 @@ function wire() {
     const file = ev.target.files[0];
     if (!file) { S.fw = null; renderFirmwareCheck(); updateEnabled(); return; }
     const data = new Uint8Array(await file.arrayBuffer());
-    S.fw = { name: file.name, data, check: null };
+    // 公式配布物との照合に使う。Web Crypto は https / localhost でのみ使える
+    const sha256 = globalThis.crypto?.subtle ? await sha256Hex(data) : null;
+    S.fw = { name: file.name, data, sha256, check: null };
     renderFirmware();
     updateEnabled();
   };
@@ -1051,6 +1121,8 @@ async function motorAction(fn, okMsg) {
       ps.appendChild(o);
     });
   void PROTOCOL_CODES;
+
+  renderFirmwareSource();
 
   // macOS は標準の CH340 ドライバでは通信できないため案内を出す
   const isMac = /Mac/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');

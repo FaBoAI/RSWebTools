@@ -232,3 +232,15 @@ tr:last-child td{border-bottom:none}
 .fw-notes a{color:var(--accent)}
 .mver{font-size:10px; color:var(--fg-mute); font-family:ui-monospace,Menlo,monospace}
 body.ota-active .tabs .tab:not([data-tab="device"]){opacity:.4; pointer-events:none}
+
+/* 入手先と最新版 */
+.fw-source{font-size:12px; color:var(--fg-dim); line-height:1.7; margin:0 0 8px;
+  background:var(--bg-2); border-radius:7px; padding:7px 10px}
+.fw-source a{color:var(--accent)}
+.fw-source a + a::before{content:" · "; color:var(--fg-mute)}
+.fw-latest-status{font-size:12px; margin:6px 0 8px; padding:6px 9px; border-radius:6px}
+.fw-latest-status.update{background:#1d2a3d; color:#9fc7ff; border:1px solid #2f4d75}
+.fw-latest-status.current{background:#14301f; color:#bff0d6; border:1px solid #2f6b52}
+.fw-latest-status.mismatch{background:#3a1614; color:#ffc9c4; border:1px solid #7a2f29}
+.fw-check .note-item{color:#bff0d6}
+.mver.outdated{color:#9fc7ff}

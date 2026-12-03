@@ -192,11 +192,23 @@
             <dl class="info-list fw-current">
               <dt>現在の版数</dt><dd id="fwCurrent">–</dd>
               <dt>機種 (UI 設定)</dt><dd id="fwModel">–</dd>
+              <dt>最新 (<span id="fwLatestDate">–</span> 時点)</dt><dd id="fwLatest">–</dd>
             </dl>
+            <p class="fw-latest-status" id="fwLatestStatus" hidden></p>
             <button id="fwReadBtn" disabled>版数を読み出す</button>
             <p class="hint">版数の読み出しは停止フレームを流用するため、動作許可が OFF のときだけ行えます。</p>
           </div>
           <div>
+            <p class="fw-source">
+              ファームウェアの入手先: RobStride 公式リリース
+              <a id="fwReleaseLink" href="https://github.com/RobStride/Product_Information/releases"
+                 target="_blank" rel="noopener">Product_Information Releases</a>
+              <span id="fwReleaseNote"></span><br>
+              <a id="fwChangelogLink" href="https://github.com/RobStride/Product_Information/releases"
+                 target="_blank" rel="noopener" hidden>更新履歴 (PDF)</a>
+              <a href="https://github.com/RobStride/Product_Information/releases" target="_blank"
+                 rel="noopener">全リリース一覧</a>
+            </p>
             <label class="field">
               <span>ファームウェアファイル (.bin)</span>
               <input type="file" id="fwFile" accept=".bin,application/octet-stream" disabled>
@@ -216,14 +228,22 @@
         <details class="fw-notes">
           <summary>書き込みの前に必ずお読みください</summary>
           <ul>
-            <li>ファームウェアは RobStride 配布の <code>.bin</code> を使ってください。ファイル名の
-                <code>rs-0x</code> が対象機種です (例: <code>rs05_0.0.3.22.bin</code>)。
+            <li>ファームウェアは RobStride 配布の <code>.bin</code> を使ってください。ファイル名の先頭が対象機種、
+                続く数字が版数です (例: <code>rs05_0.5.0.17.bin</code> は RS05 用の 0.5.0.17)。
                 機種設定と一致しないファイルは書き込めません。</li>
             <li>書き込み中は USB ケーブルとモータの電源を抜かないでください。ブラウザのタブも閉じないでください。</li>
             <li>モータの CAN ボーレートは 1Mbps である必要があります (マニュアル)。</li>
             <li>失敗・中止した場合は、モータの電源を入れ直してから再度書き込んでください
                 (マニュアル: 失敗しても内部のプログラムは失われない)。</li>
             <li>1 台ずつ書き込みます。書き込み中は他の操作はできません。</li>
+            <li>選んだファイルは、公式配布物 (一覧の確認日時点) の SHA-256 と照合します。同じ名前で中身が違う
+                (ダウンロードの破損・改変) ファイルは書き込めません。</li>
+            <li>版数の 2 番目の数字は機種番号です (<code>rs05</code> は <code>0.5.x.y</code>)。
+                モータが今動かしているファームウェアと系統の違うファイルは書き込めません。</li>
+            <li>RS03 / RS04 は、更新履歴に「更新後は機械原点の再設定が必要」と書かれた版があります。
+                更新後は原点を確認してください。</li>
+            <li>更新履歴 PDF は最新のバイナリより古い内容のことがあります
+                (2026-12-03 時点の PDF は RS05 0.5.0.14 / RS00 0.0.3.32 までの記載)。</li>
             <li>手順は RobStride 公式の OTA 仕様 (<a href="https://github.com/RobStride/Product_Information/tree/main/OTA"
                 target="_blank" rel="noopener">Product_Information/OTA</a>) に従っています。</li>
           </ul>

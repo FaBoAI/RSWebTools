@@ -9,9 +9,11 @@ USB-CAN アダプタの AT シリアルプロトコルを話し、私有プロ�
   python tools/fake_motor.py --ids 1,5  # 複数台
 
 ファームウェア更新 (OTA) の検証用に、版数読出とブートローダの模型も持つ。
-  --version 0.0.3.19   起動時の版数
-  --ota-drop 0.01      転送パケットの ACK を確率的に返さない (ACK 欠落)
-  --ota-nack 0.01      確率的に再送を要求する (受信エラー)
+  --ids 1:RS05:0.5.0.13  機種と起動時の版数を ID ごとに指定
+  --ota-drop 0.01        転送パケットの ACK を確率的に返さない (ACK 欠落)
+  --ota-nack 0.01        確率的に再送を要求する (受信エラー)
+版数を省略すると、その機種の古い公式版 (V25.10.27 のもの) で起動する。RobStride の
+版数は 0.NN.x.y の NN が機種番号なので、機種と版数の系統は揃えること。
 書き込んだイメージに b"RSVER" + 4 バイトが含まれていればそれを新しい版数とし、
 含まれていなければ版数の末尾を 1 つ進める。
 """
@@ -65,9 +67,17 @@ DEFAULTS = {
 }
 
 
+#: 版数を省略したときの起動版数 (公式リリース V25.10.27 の版数。最新より古い)
+DEFAULT_VERSIONS = {
+    "RS00": "0.0.3.19", "RS01": "0.1.3.10", "RS02": "0.2.3.20", "RS03": "0.3.1.21",
+    "RS04": "0.4.1.21", "RS05": "0.5.0.6", "RS06": "0.6.0.4",
+}
+
+
 class FakeMotor:
-    def __init__(self, motor_id: int, model: str = "RS00", version: str = "0.0.3.19",
+    def __init__(self, motor_id: int, model: str = "RS00", version: str | None = None,
                  ota_drop: float = 0.0, ota_nack: float = 0.0):
+        version = version or DEFAULT_VERSIONS.get(get_profile(model).key, "0.0.3.19")
         self.id = motor_id
         self.version = [int(x) for x in version.split(".")]
         self.ota_drop = ota_drop
@@ -298,20 +308,19 @@ def main():
                     help="カンマ区切りの CAN_ID。機種を混在させる場合は "
                          "'1:RS00,5:RS06' のように ID:機種 で指定する")
     ap.add_argument("--model", default="RS00", help="機種を省略した ID に使う既定機種")
-    ap.add_argument("--version", default="0.0.3.19", help="起動時のファームウェア版数")
+    ap.add_argument("--version", default=None,
+                    help="全機体の起動版数 (省略時は機種ごとの既定。ID ごとなら --ids 1:RS05:0.5.0.13)")
     ap.add_argument("--ota-drop", type=float, default=0.0, help="OTA 転送の ACK を返さない確率")
     ap.add_argument("--ota-nack", type=float, default=0.0, help="OTA 転送で再送を要求する確率")
     args = ap.parse_args()
 
     motors = []
     for spec in args.ids.split(","):
-        spec = spec.strip()
-        if ":" in spec:
-            mid, model = spec.split(":", 1)
-        else:
-            mid, model = spec, args.model
-        motors.append(FakeMotor(int(mid), model.strip(), args.version,
-                                args.ota_drop, args.ota_nack))
+        fields = [x.strip() for x in spec.strip().split(":")]
+        mid = int(fields[0])
+        model = fields[1] if len(fields) > 1 else args.model
+        version = fields[2] if len(fields) > 2 else args.version
+        motors.append(FakeMotor(mid, model, version, args.ota_drop, args.ota_nack))
     master, slave = pty.openpty()
     os.set_blocking(master, False)
     name = os.ttyname(slave)

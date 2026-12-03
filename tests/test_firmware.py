@@ -22,7 +22,7 @@ from backend.protocol import (
 )
 
 HOST = 0xFD
-UID = bytes.fromhex("2E3B30211831B607")      # 実機 RS05 の MCU 固有 ID
+UID = bytes.fromhex("2E3B30211831B607")      # 実機 (CAN_ID 1, RS00 系 0.0.3.19) の MCU 固有 ID
 
 
 # ---------------------------------------------------------------------------
@@ -145,11 +145,23 @@ def padded(image):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name,model,version", [
-    ("rs00_0.0.3.22.bin", "RS00", "0.0.3.22"),          # 公式 OTA.py の例
-    ("RS05-0.0.3.19.bin", "RS05", "0.0.3.19"),
-    ("/home/u/Downloads/rs06_1.2.3.4.bin", "RS06", "1.2.3.4"),
-    ("rs-05_0.0.3.20.bin", "RS05", "0.0.3.20"),
-    ("el05_0.0.1.2.bin", "EL05", "0.0.1.2"),
+    # V26.05.19 (2026-12-03 時点の最新) の実際の配布物
+    ("rs00_0.0.3.36.bin", "RS00", "0.0.3.36"),
+    ("rs01_0.1.3.21.bin", "RS01", "0.1.3.21"),
+    ("rs02_0.2.3.36.bin", "RS02", "0.2.3.36"),
+    ("rs03_0.3.1.50.bin", "RS03", "0.3.1.50"),
+    ("rs04_0.4.1.38.bin", "RS04", "0.4.1.38"),
+    ("rs05_0.5.0.17.bin", "RS05", "0.5.0.17"),
+    ("rs06_0.6.0.18.bin", "RS06", "0.6.0.18"),
+    ("rs10_0.10.0.6.bin", "RS10", "0.10.0.6"),
+    ("el05_1.0.5.0.6.bin", "EL05", "1.0.5.0.6"),          # 5 桁の版数
+    # 過去の配布物の表記ゆれ
+    ("rs00-0.0.3.27.bin", "RS00", "0.0.3.27"),            # ハイフン区切り (V26.04.07)
+    ("EL05_1.0.5.0.4.bin", "EL05", "1.0.5.0.4"),          # 大文字 (V26.04.07)
+    ("rs03_3.1.30.bin", "RS03", "0.3.1.30"),              # 先頭の 0. が欠けた 3 桁 (V25.12.09)
+    ("rs00_0.0.3.22.bin", "RS00", "0.0.3.22"),            # 公式 OTA.py の例
+    ("/home/u/Downloads/rs06_0.6.0.4.bin", "RS06", "0.6.0.4"),
+    ("rs-05_0.5.0.6.bin", "RS05", "0.5.0.6"),
     ("firmware.bin", None, None),
 ])
 def test_parse_firmware_filename(name, model, version):
@@ -158,34 +170,58 @@ def test_parse_firmware_filename(name, model, version):
     assert info["version"] == version
 
 
+def test_three_part_version_is_only_normalized_when_it_matches_the_model():
+    assert F.parse_firmware_filename("rs03_3.1.30.bin")["version_normalized"] is True
+    # 先頭が機種番号と一致しない 3 桁はそのまま (推測で読み替えない)
+    info = F.parse_firmware_filename("rs05_3.1.30.bin")
+    assert info["version"] == "3.1.30" and info["version_normalized"] is False
+
+
+@pytest.mark.parametrize("version,family", [
+    ("0.0.3.19", "RS00"), ("0.5.0.17", "RS05"), ("0.6.0.18", "RS06"), ("0.10.0.6", "RS10"),
+    ("1.0.5.0.6", None),      # EL05 は体系が違う
+    ("3.1.30", None),         # 3 桁は判定しない
+    (None, None),
+])
+def test_firmware_family(version, family):
+    assert F.firmware_family(version) == family
+
+
 def test_parse_firmware_filename_detects_canfd():
     assert F.parse_firmware_filename("rs05_canfd_0.0.1.1.bin")["canfd"] is True
     assert F.parse_firmware_filename("rs05_0.0.1.1.bin")["canfd"] is False
 
 
 def test_compare_versions():
-    assert F.compare_versions("0.0.3.19", "0.0.3.22") == -1
-    assert F.compare_versions("0.0.3.22", "0.0.3.22") == 0
-    assert F.compare_versions("0.5.0.13", "0.0.3.22") == 1
-    assert F.compare_versions(None, "0.0.3.22") is None
+    assert F.compare_versions("0.5.0.13", "0.5.0.17") == -1
+    assert F.compare_versions("0.5.0.17", "0.5.0.17") == 0
+    assert F.compare_versions("0.0.3.36", "0.0.3.19") == 1
+    assert F.compare_versions(None, "0.5.0.17") is None
+    assert F.compare_versions("1.0.5.0.6", "0.5.0.17") is None     # 桁数が違えば比べない
 
 
 def test_check_firmware_ok():
-    chk = F.check_firmware("rs05_0.0.3.22.bin", make_image(1000), "RS05", "0.0.3.19")
+    # カタログ (2026-12-03 時点) より新しい版 -> 公式照合はできないが書き込める
+    chk = F.check_firmware("rs05_0.5.0.20.bin", make_image(1000), "RS05", "0.5.0.13")
     assert chk.ok
     assert chk.packets == 125
     assert chk.warnings == []
+    assert chk.official is None
+    assert chk.file_family == "RS05" and chk.current_family == "RS05"
+    assert any("より新しい版" in n for n in chk.notes)
 
 
 @pytest.mark.parametrize("name,data,model,needle", [
-    ("rs05_0.0.3.22.bin", b"", "RS05", "空"),
-    ("rs05_0.0.3.22.bin", b"\x00" * (F.MAX_FIRMWARE_SIZE + 1), "RS05", "大きすぎ"),
-    ("rs05_0.0.3.22.hex", make_image(64), "RS05", ".bin"),
-    ("rs05_0.0.3.22.bin", b":1000000000100020D50100080D0100080F01000800\r\n", "RS05", "Intel HEX"),
-    ("rs05_canfd_0.0.3.22.bin", make_image(64), "RS05", "CAN FD"),
-    ("rs00_0.0.3.22.bin", make_image(64), "RS05", "RS00 用"),         # 機種の取り違え
-    ("el05_0.0.3.22.bin", make_image(64), "RS05", "EL05 用"),
-    ("rs05_0.0.3.22.bin", make_image(64), None, "未設定"),
+    ("rs05_0.5.0.20.bin", b"", "RS05", "空"),
+    ("rs05_0.5.0.20.bin", b"\x00" * (F.MAX_FIRMWARE_SIZE + 1), "RS05", "大きすぎ"),
+    ("rs05_0.5.0.20.hex", make_image(64), "RS05", ".bin"),
+    ("rs05_0.5.0.20.bin", b":1000000000100020D50100080D0100080F01000800\r\n", "RS05", "Intel HEX"),
+    ("rs05_canfd_0.5.0.20.bin", make_image(64), "RS05", "CAN FD"),
+    ("rs00_0.0.3.30.bin", make_image(64), "RS05", "RS00 用"),         # 機種の取り違え
+    ("el05_1.0.5.0.9.bin", make_image(64), "RS05", "EL05 用"),
+    ("rs10_0.10.0.9.bin", make_image(64), "RS05", "RS10 用"),         # 未対応機種
+    ("rs05_0.5.0.20.bin", make_image(64), None, "未設定"),
+    ("rs05_0.0.3.36.bin", make_image(64), "RS05", "改名"),            # 名前と版数の系統が違う
 ])
 def test_check_firmware_errors(name, data, model, needle):
     chk = F.check_firmware(name, data, model)
@@ -193,13 +229,87 @@ def test_check_firmware_errors(name, data, model, needle):
     assert any(needle in e for e in chk.errors), chk.errors
 
 
+def test_check_firmware_blocks_file_for_other_firmware_family():
+    """モータが RS00 系 (0.0.3.19) で動いているのに RS05 用を書かせない。
+
+    利用者が機種設定を RS05 にしていても、モータ自身の版数が RS00 系を示すなら止める。
+    (2026-12-03 の実機 CAN_ID 1 がまさにこの状態だった)
+    """
+    chk = F.check_firmware("rs05_0.5.0.20.bin", make_image(64), "RS05", "0.0.3.19")
+    assert not chk.ok
+    assert chk.current_family == "RS00"
+    assert any("RS00 系のファームウェア (0.0.3.19)" in e for e in chk.errors)
+
+
 def test_check_firmware_warnings():
     assert any("判別できません" in w
                for w in F.check_firmware("firmware.bin", make_image(64), "RS05").warnings)
     assert any("ダウングレード" in w
-               for w in F.check_firmware("rs05_0.0.3.18.bin", make_image(64), "RS05", "0.0.3.19").warnings)
+               for w in F.check_firmware("rs05_0.5.0.12.bin", make_image(64), "RS05", "0.5.0.13").warnings)
     assert any("同じ" in w
-               for w in F.check_firmware("rs05_0.0.3.19.bin", make_image(64), "RS05", "0.0.3.19").warnings)
+               for w in F.check_firmware("rs05_0.5.0.13.bin", make_image(64), "RS05", "0.5.0.13").warnings)
+    # カタログより古い版は最新版を案内する
+    older = F.check_firmware("rs05_0.5.0.13.bin", make_image(64), "RS05", "0.5.0.6")
+    assert any("最新は 0.5.0.17" in w and "rs05_0.5.0.17.bin" in w for w in older.warnings)
+    assert older.latest["version"] == "0.5.0.17"
+    assert older.latest["checked_at"] == "2026-12-03"
+
+
+# ---------------------------------------------------------------------------
+# 公式配布物のカタログ (2026-12-03 時点の最新 V26.05.19)
+# ---------------------------------------------------------------------------
+
+from backend.firmware_catalog import FIRMWARE_CATALOG   # noqa: E402
+
+
+def test_catalog_is_the_release_confirmed_on_2026_12_03():
+    assert FIRMWARE_CATALOG["release"] == "V26.05.19"
+    assert FIRMWARE_CATALOG["checked_at"] == "2026-12-03"
+    assert FIRMWARE_CATALOG["release_url"] == \
+        "https://github.com/RobStride/Product_Information/releases/tag/V26.05.19"
+
+
+def test_catalog_entries_are_self_consistent():
+    models = [f["model"] for f in FIRMWARE_CATALOG["files"]]
+    assert {"RS00", "RS01", "RS02", "RS03", "RS04", "RS05", "RS06"} <= set(models)
+    assert len(models) == len(set(models))                       # 1 機種 1 ファイル
+    for f in FIRMWARE_CATALOG["files"]:
+        info = F.parse_firmware_filename(f["filename"])
+        assert info["model"] == f["model"] and info["version"] == f["version"], f
+        if f["model"].startswith("RS"):
+            assert F.firmware_family(f["version"]) == f["model"], f   # 版数の系統 = 機種
+        assert len(f["sha256"]) == 64 and int(f["sha256"], 16) >= 0
+        assert 0 < f["size"] <= F.MAX_FIRMWARE_SIZE
+        assert f["url"].endswith("/releases/download/V26.05.19/" + f["filename"])
+
+
+def test_check_firmware_recognizes_official_file(monkeypatch):
+    """公式配布物と SHA-256 が一致すれば「公式」と表示する。"""
+    import hashlib
+    image = make_image(3000)
+    fake = {"model": "RS05", "filename": "rs05_0.5.0.17.bin", "version": "0.5.0.17",
+            "size": len(image), "sha256": hashlib.sha256(image).hexdigest(), "url": "u"}
+    monkeypatch.setitem(F.FIRMWARE_CATALOG, "files", [fake])
+    chk = F.check_firmware("rs05_0.5.0.17.bin", image, "RS05", "0.5.0.13")
+    assert chk.ok and chk.official is True
+    assert any("公式配布物" in n and "一致" in n for n in chk.notes)
+
+
+def test_check_firmware_rejects_corrupted_official_file(monkeypatch):
+    """公式配布物と同名なのに中身が違えば、破損・改変として書き込ませない。"""
+    image = make_image(3000)
+    fake = {"model": "RS05", "filename": "rs05_0.5.0.17.bin", "version": "0.5.0.17",
+            "size": len(image), "sha256": "0" * 64, "url": "u"}
+    monkeypatch.setitem(F.FIRMWARE_CATALOG, "files", [fake])
+    chk = F.check_firmware("rs05_0.5.0.17.bin", image, "RS05", "0.5.0.13")
+    assert not chk.ok and chk.official is False
+    assert any("中身が一致しません" in e for e in chk.errors)
+
+
+def test_real_catalog_rejects_fake_data_named_like_official_file():
+    """実カタログでも、公式名を名乗る偽データは弾かれる。"""
+    chk = F.check_firmware("rs05_0.5.0.17.bin", make_image(98996), "RS05", "0.5.0.13")
+    assert chk.official is False and not chk.ok
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +495,9 @@ def test_updater_rejects_bad_inputs():
 # 版数読出とモータクライアント経由の書き込み
 # ---------------------------------------------------------------------------
 
-REAL_VERSION_FRAME = CanFrame(0x020001FD, bytes.fromhex("00C4560000031307"))   # 実機 RS05
+# 実機 (2026-12-03, CAN_ID 1) の応答。0.0.3.19 は公式リリース V25.10.27 の
+# rs00-0.0.3.19.bin と同じ版数で、RS00 系のファームウェア。
+REAL_VERSION_FRAME = CanFrame(0x020001FD, bytes.fromhex("00C4560000031307"))
 
 
 def test_decode_real_version_frame():
@@ -511,3 +623,12 @@ def test_client_update_firmware_recovers_motor_stuck_in_bootloader():
     result = c.update_firmware(1, image, retry_pause=0)
     assert result["state"] == "done"
     assert boot.image() == padded(image)
+
+
+def test_versions_of_different_families_are_not_compared():
+    """0.5.0.6 (RS05 系) と 0.0.3.36 (RS00 系) を「ダウングレード」などと比べない。"""
+    cross = F.check_firmware("rs00_0.0.3.30.bin", make_image(64), "RS05", "0.5.0.6")
+    assert not any("ダウングレード" in w or "同じ版数" in w for w in cross.warnings)
+    renamed = F.check_firmware("rs05_0.0.3.36.bin", make_image(64), "RS05", "0.5.0.6")
+    assert not any("最新は" in w for w in renamed.warnings)      # 改名ファイルに最新版を案内しない
+    assert any("改名" in e for e in renamed.errors)

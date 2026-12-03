@@ -2,3 +2,4 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 pyserial>=3.5
 pytest>=8.0
+certifi>=2024.2.2   # tools/update_firmware_catalog.py の TLS 検証用

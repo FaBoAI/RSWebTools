@@ -254,3 +254,29 @@ test('速度制限でも絞り込める', async () => {
   assert.ok(!keys.includes('RS03') && !keys.includes('RS04'));
   assert.ok(keys.includes('RS01') && keys.includes('RS06'));
 });
+
+test('機種判別はモータの版数の系統を最優先にする', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  let r = identifyModel({ limit_torque: 5.0 }, '0.0.3.19');
+  assert.equal(r.best.key, 'RS00');
+  assert.equal(r.confident, true);
+  assert.equal(r.firmwareFamily, 'RS00');
+  r = identifyModel({ limit_torque: 36.0 }, '0.0.3.19');          // 版数と制限値が矛盾
+  assert.equal(r.best.key, 'RS00');
+  assert.equal(r.confident, false);
+  assert.ok(r.best.reason.includes('矛盾'));
+  r = identifyModel({ limit_torque: 36.0 }, '0.10.0.6');          // 未対応機種
+  assert.equal(r.confident, false);
+  assert.ok(r.best.reason.includes('未対応機種'));
+});
+
+test('版数の機種と別の機種の T_MAX にだけ一致する制限値なら確定扱いしない', async () => {
+  const { identifyModel } = await import('./protocol.js');
+  let r = identifyModel({ limit_torque: 5.5 }, '0.0.3.19');       // RS00 系なのに RS05 の T_MAX
+  assert.equal(r.best.key, 'RS00');
+  assert.equal(r.confident, false);
+  assert.ok(r.best.reason.includes('RS05 の T_MAX'));
+  r = identifyModel({ limit_torque: 17.0 }, '0.2.3.36');          // RS01/RS02 とも 17 だが版数と一致
+  assert.equal(r.best.key, 'RS02');
+  assert.equal(r.confident, true);
+});

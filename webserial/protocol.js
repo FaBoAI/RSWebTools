@@ -45,10 +45,11 @@ export const COMM_NAMES = {
 // --------------------------------------------------------------------------
 // ファームウェア版数の読み出し (backend/protocol.py と同じ)
 // 最新マニュアルでは「版数読取フレーム」は通信タイプ 4 (停止) の小節にある。
-// 旧版の「通信タイプ 26」は誤記で、実機はタイプ 0x1A に応答しない。
+// 旧版の「通信タイプ 26」は誤記で、実機はタイプ 0x1A に応答しない (RS00 / RS06 で確認)。
 //   要求: タイプ 4 / データ = 00 C4 00 00 00 00 00 00
 //   応答: タイプ 2 形式 / データ = 00 C4 56 v3 v4 v5 v6 xx
-// 実機 RS05: 020001FD#00 C4 56 00 00 03 13 07 -> 0.0.3.19
+// 実機 (2026-12-03, CAN_ID 1): 020001FD#00 C4 56 00 00 03 13 07 -> 0.0.3.19
+// (公式リリース V25.10.27 の rs00-0.0.3.19.bin と同じ版数 = RS00 系)
 // 応答がタイプ 2 なので、受信側は isVersionFrame() で先に振り分けること。
 // --------------------------------------------------------------------------
 
@@ -66,7 +67,7 @@ export function decodeVersion(frame) {
     motorId: frame.motorId,
     version: parts.join('.'),
     parts,
-    // Byte7 はマニュアルに記載がないため解釈せずに残す (実機 RS05 では 0x07)
+    // Byte7 はマニュアルに記載がないため解釈せずに残す (実機 CAN_ID 1 / RS00 系では 0x07)
     byte7: frame.data.length >= 8 ? frame.data[7] : null,
     raw: hex(frame.data).replace(/ /g, ''),
   };
@@ -352,8 +353,8 @@ export const PARAMS_BY_INDEX = Object.fromEntries(PARAMS.map((p) => [p.index, p]
  * ただし利用者が制限値を下げている場合は一致しないため、あくまで推定。
  */
 export function identifyModel({ limit_torque = null, limit_spd = null, limit_cur = null } = {},
-                              tol = 1e-3) {
-  const candidates = [];
+                              firmwareVersion = null, tol = 1e-3) {
+  let candidates = [];
   for (const pr of Object.values(PROFILES)) {
     if (limit_torque !== null && limit_torque > pr.t_max + tol) continue;
     if (limit_spd !== null && limit_spd > pr.v_max + tol) continue;
@@ -376,11 +377,42 @@ export function identifyModel({ limit_torque = null, limit_spd = null, limit_cur
   candidates.sort((a, b) => (a.exact === b.exact
     ? PROFILES[a.key].t_max - PROFILES[b.key].t_max
     : (a.exact ? -1 : 1)));
-  const best = candidates[0] ?? null;
+  let best = candidates[0] ?? null;
+  let confident = Boolean(best && best.exact && candidates.filter((c) => c.exact).length === 1);
+
+  // モータが報告するファームウェア版数 (0.NN.x.y の NN が機種番号) を最優先にする。
+  // 制限値は利用者が下げられるが、版数は動いているファームウェアそのものを示し、
+  // フィードバックの換算レンジもそのファームウェアが決めるため (backend/models.py と同じ)。
+  const fv = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(String(firmwareVersion ?? ''));
+  const family = fv && Number(fv[1]) === 0 ? `RS${String(Number(fv[2])).padStart(2, '0')}` : null;
+  if (family && PROFILES[family]) {
+    const consistent = candidates.some((c) => c.key === family);
+    const pr = PROFILES[family];
+    const familyExact = limit_torque !== null && Math.abs(limit_torque - pr.t_max) <= tol;
+    // limit_torque が版数の機種ではなく別の機種の T_MAX とだけ一致するなら、証拠が食い違う。
+    // 換算は動いているファームウェアに従う (版数の機種を選ぶ) が、確定とは言わない。
+    const others = candidates.filter((c) => c.exact && c.key !== family).map((c) => c.key);
+    let reason = `ファームウェア ${firmwareVersion} は ${family} 系`;
+    if (!consistent) {
+      reason += ' (ただし読み出した制限値とは矛盾します)';
+    } else if (others.length && !familyExact) {
+      reason += ` (ただし limit_torque ${limit_torque} は ${others.join('/')} の T_MAX と`
+        + '一致します。機体の表示も確認してください)';
+    }
+    best = { key: family, label: pr.label, exact: familyExact, reason };
+    candidates = [best, ...candidates.filter((c) => c.key !== family)];
+    confident = consistent && !(others.length && !familyExact);
+  } else if (family) {
+    confident = false;
+    const reason = `ファームウェア ${firmwareVersion} は未対応機種 (${family} 系) のものです`;
+    if (best) best = { ...best, reason: `${reason}。制限値からの推定: ${best.reason}` };
+  }
   return {
     candidates,
     best,
-    confident: Boolean(best && best.exact && candidates.filter((c) => c.exact).length === 1),
+    confident,
     measured: { limit_torque, limit_spd, limit_cur },
+    firmwareVersion,
+    firmwareFamily: family,
   };
 }

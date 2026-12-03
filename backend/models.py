@@ -104,6 +104,7 @@ class ModelGuess:
 def identify(limit_torque: Optional[float] = None,
              limit_spd: Optional[float] = None,
              limit_cur: Optional[float] = None,
+             firmware_version: Optional[str] = None,
              tol: float = 1e-3) -> Dict[str, object]:
     """モータから読んだ制限値から機種を推定する。
 
@@ -142,11 +143,41 @@ def identify(limit_torque: Optional[float] = None,
     # 完全一致を優先し、その中では T_MAX が小さい (=より限定的な) 機種を先に
     candidates.sort(key=lambda g: (not g.exact, PROFILES[g.key].t_max))
     best = candidates[0] if candidates else None
+    confident = bool(best and best.exact and sum(1 for c in candidates if c.exact) == 1)
+
+    # モータが報告するファームウェア版数 (0.NN.x.y の NN が機種番号) を最優先にする。
+    # 制限値は利用者が下げられるが、版数は動いているファームウェアそのものを示し、
+    # フィードバックの換算レンジもそのファームウェアが決めるため。
+    from .firmware import firmware_family     # firmware -> models の循環を避けて遅延 import
+    family = firmware_family(firmware_version)
+    if family in PROFILES:
+        consistent = any(c.key == family for c in candidates)
+        pr = PROFILES[family]
+        family_exact = bool(limit_torque is not None and abs(limit_torque - pr.t_max) <= tol)
+        # limit_torque が版数の機種ではなく別の機種の T_MAX とだけ一致するなら、証拠が食い違う。
+        # 換算は動いているファームウェアに従う (版数の機種を選ぶ) が、確定とは言わない。
+        others = [c.key for c in candidates if c.exact and c.key != family]
+        reason = f"ファームウェア {firmware_version} は {family} 系"
+        if not consistent:
+            reason += " (ただし読み出した制限値とは矛盾します)"
+        elif others and not family_exact:
+            reason += (f" (ただし limit_torque {limit_torque} は {'/'.join(others)} の T_MAX と"
+                       "一致します。機体の表示も確認してください)")
+        best = ModelGuess(key=family, label=pr.label, exact=family_exact, reason=reason)
+        candidates = [best] + [c for c in candidates if c.key != family]
+        confident = consistent and not (others and not family_exact)
+    elif family is not None:
+        confident = False
+        reason = f"ファームウェア {firmware_version} は未対応機種 ({family} 系) のものです"
+        if best:
+            best = ModelGuess(best.key, best.label, best.exact, f"{reason}。制限値からの推定: {best.reason}")
+
     return {
         "candidates": [c.as_dict() for c in candidates],
         "best": best.as_dict() if best else None,
-        "confident": bool(best and best.exact
-                          and sum(1 for c in candidates if c.exact) == 1),
+        "confident": confident,
         "measured": {"limit_torque": limit_torque, "limit_spd": limit_spd,
                      "limit_cur": limit_cur},
+        "firmware_version": firmware_version,
+        "firmware_family": family,
     }

@@ -89,7 +89,14 @@ const S = {
   versions: {},        // motorId -> ファームウェア版数
   fw: null,            // 選択中のファームウェア {name, data, check}
   ota: null,           // サーバーで進行中の書き込み (active の間だけ値を持つ)
+  catalog: null,       // RobStride 公式の最新ファームウェア一覧 (サーバーから取得)
 };
+
+// 表示用の小さな補助 (書き込み可否の判定はサーバー側 backend/firmware.py が行う)
+const parseVer = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(String(v ?? '')); return m ? m.slice(1).map(Number) : null; };
+const familyOf = (v) => { const p = parseVer(v); return p && p[0] === 0 ? `RS${String(p[1]).padStart(2, '0')}` : null; };
+const olderThan = (a, b) => { const pa = parseVer(a); const pb = parseVer(b); if (!pa || !pb) return false; for (let i = 0; i < 4; i += 1) if (pa[i] !== pb[i]) return pa[i] < pb[i]; return false; };
+const latestFor = (model) => (S.catalog && model ? S.catalog.files.find((f) => f.model === model) ?? null : null);
 
 // =========================================================================
 // WebSocket
@@ -238,7 +245,15 @@ function renderMotorList() {
     const model = el('span', 'mmodel', modelOf(m.motor_id) + (m.guessed ? ' (推定)' : ''));
     if (m.guessReason) model.title = m.guessReason;
     left.appendChild(model);
-    if (S.versions[m.motor_id]) left.appendChild(el('span', 'mver', `FW ${S.versions[m.motor_id]}`));
+    if (S.versions[m.motor_id]) {
+      const cur = S.versions[m.motor_id];
+      const latest = latestFor(familyOf(cur));
+      const outdated = latest && olderThan(cur, latest.version);
+      const ver = el('span', `mver${outdated ? ' outdated' : ''}`,
+        `FW ${cur}${outdated ? ` → ${latest.version} あり` : ''}`);
+      if (outdated) ver.title = `${S.catalog.checked_at} 時点の最新は ${latest.filename}`;
+      left.appendChild(ver);
+    }
     li.appendChild(left);
 
     const t = S.telemetry[m.motor_id];
@@ -303,10 +318,62 @@ const OTA_STATE_LABELS = {
 };
 const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
 
+/** 入手先 (公式リリース) のリンクを一覧から設定する */
+function renderFirmwareSource() {
+  const c = S.catalog;
+  if (!c) return;
+  const link = $('fwReleaseLink');
+  link.href = c.release_url;
+  link.textContent = c.release;
+  $('fwReleaseNote').textContent = `(${c.checked_at} 時点の最新)`;
+  $('fwLatestDate').textContent = c.checked_at;
+  if (c.changelog_url) {
+    $('fwChangelogLink').href = c.changelog_url;
+    $('fwChangelogLink').hidden = false;
+  }
+}
+
+function renderLatest() {
+  const id = S.motorId;
+  const dd = $('fwLatest');
+  const status = $('fwLatestStatus');
+  dd.innerHTML = '';
+  status.hidden = true;
+  if (id === null || !S.catalog) { dd.textContent = '–'; return; }
+  const model = modelOf(id);
+  const latest = latestFor(model);
+  if (!latest) { dd.textContent = `${model} は一覧にありません`; return; }
+  const a = el('a', null, latest.version);
+  a.href = latest.url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.title = `${latest.filename} (SHA-256 ${latest.sha256})`;
+  dd.appendChild(a);
+  dd.appendChild(el('span', 'mver', ` ${latest.filename}`));
+
+  const cur = S.versions[id];
+  if (!cur) return;
+  const fam = familyOf(cur);
+  status.hidden = false;
+  if (fam && fam !== model) {
+    status.className = 'fw-latest-status mismatch';
+    status.textContent = `モータは ${fam} 系のファームウェア (${cur}) で動いています。機種設定 (${model}) を確認してください`;
+  } else if (olderThan(cur, latest.version)) {
+    status.className = 'fw-latest-status update';
+    status.textContent = `更新があります: ${cur} → ${latest.version}`;
+  } else {
+    status.className = 'fw-latest-status current';
+    status.textContent = `${S.catalog.checked_at} 時点の最新です`;
+  }
+}
+
 function renderFirmware() {
   const id = S.motorId;
   $('fwCurrent').textContent = id !== null ? (S.versions[id] ?? '未取得') : '–';
-  $('fwModel').textContent = id !== null ? modelOf(id) : '–';
+  const sel = S.motors.find((m) => m.motor_id === id);
+  $('fwModel').textContent = id !== null ? modelOf(id) + (sel?.guessed ? ' (推定)' : '') : '–';
+  $('fwModel').title = sel?.guessed && sel.guessReason ? sel.guessReason : '';
+  renderLatest();
   renderFirmwareCheck();
 }
 
@@ -326,10 +393,17 @@ function renderFirmwareCheck() {
     dl.appendChild(el('dd', null, v));
   });
   box.appendChild(dl);
-  if (c.ok && !c.warnings.length) box.appendChild(el('div', null, '書き込めます'));
+  // 書き込みは機種設定に依存するので、推定のままなら機体の表示で確かめてもらう
+  const sel = S.motors.find((m) => m.motor_id === S.motorId);
+  const guessWarn = sel?.guessed
+    ? `機種 (${modelOf(S.motorId)}) は推定です。機体の表示で機種を確かめ、違えば機種設定を直してから書き込んでください`
+    : null;
+  if (c.ok && !c.warnings.length && !guessWarn) box.appendChild(el('div', null, '書き込めます'));
   const ul = el('ul');
   c.errors.forEach((e) => ul.appendChild(el('li', null, e)));
   c.warnings.forEach((w) => ul.appendChild(el('li', 'warn-item', w)));
+  if (guessWarn) ul.appendChild(el('li', 'warn-item', guessWarn));
+  (c.notes ?? []).forEach((n) => ul.appendChild(el('li', 'note-item', n)));
   if (ul.children.length) box.appendChild(ul);
 }
 
@@ -425,6 +499,8 @@ async function identifyAll() {
   for (const m of S.motors) {
     try {
       const r = await api(`/api/motor/${m.motor_id}/identify`, { method: 'POST' });
+      // サーバーは版数 (= 動いているファームウェアの機種系統) を最優先の手がかりにしている
+      if (r.firmware_version) S.versions[m.motor_id] = r.firmware_version;
       if (r.best) {
         S.models[m.motor_id] = r.best.key;
         // 選択していないモータの機種もサーバへ伝える。
@@ -844,8 +920,7 @@ function wire() {
       S.motors = d.motors;
       renderMotorList();
       if (d.motors.length) {
-        await identifyAll();
-        await readVersions();
+        await identifyAll();      // 版数もここで読む (動作許可 OFF のとき)
         await selectMotor(d.motors[0].motor_id);
         const models = S.motors.map((m) => `${m.motor_id}:${modelOf(m.motor_id)}`).join(', ');
         toast(`${d.motors.length} 台を検出しました (${models})`, 'ok');
@@ -1096,6 +1171,11 @@ async function motorAction(path, body, okMsg) {
   wire();
   connectWs();
   await loadPorts();
+
+  try {
+    S.catalog = await api('/api/firmware/catalog');
+    renderFirmwareSource();
+  } catch { /* 一覧が取れなくても他の機能は使える */ }
 
   const models = await api('/api/models');
   const sel = $('modelSelect');

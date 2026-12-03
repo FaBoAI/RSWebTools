@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -33,6 +34,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, List, Optional, Tuple
 
+from .firmware_catalog import FIRMWARE_CATALOG
 from .protocol import CanFrame, CommType, pack_ext_id
 
 log = logging.getLogger(__name__)
@@ -57,22 +59,37 @@ DOCUMENTED_FAILURE_CODES = (0x0F, 0xF0)
 # --------------------------------------------------------------------------
 
 _MODEL_RE = re.compile(r"(?i)(?:^|[^a-z0-9])(rs|el)[-_ ]?(\d{2})(?!\d)")
-_VERSION_RE = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})")
+#: 3 つ以上の数字を . でつないだもの。公式の配布物には 4 つ (rs05_0.5.0.17)、
+#: 3 つ (rs03_3.1.30、先頭の "0." が欠けた古い表記)、5 つ (EL05_1.0.5.0.6) がある。
+_VERSION_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){2,})(?![\d])")
 
 
 def parse_firmware_filename(name: str) -> dict:
     """ファイル名から機種と版数を読み取る。
 
-    マニュアル: 「ファームウェア名の rs-0x が対象の機種」。公式の例は
-    ``rs00_0.0.3.22.bin``。読み取れない項目は None。
+    マニュアル: 「ファームウェア名の rs-0x が対象の機種」。公式配布物の名前は
+    ``rs05_0.5.0.17.bin`` / ``rs00-0.0.3.27.bin`` / ``EL05_1.0.5.0.4.bin`` など。
+    読み取れない項目は None。
+
+    RobStride の版数は ``0.NN.x.y`` の NN が機種番号になっている (後述 firmware_family)。
+    古い RS03 の配布物 ``rs03_3.1.30.bin`` のように先頭の ``0.`` が欠けた 3 桁表記は、
+    先頭の数字が機種番号と一致する場合に限り ``0.3.1.30`` と読み替える。
     """
     base = re.split(r"[\\/]", name or "")[-1]
     m = _MODEL_RE.search(base)
-    v = _VERSION_RE.search(base)
+    model = f"{m.group(1).upper()}{m.group(2)}" if m else None
+    v = _VERSION_RE.search(base[m.end():] if m else base)
+    version = ".".join(str(int(x)) for x in v.group(1).split(".")) if v else None
+    normalized = False
+    if version and model and model.startswith("RS"):
+        parts = version.split(".")
+        if len(parts) == 3 and int(parts[0]) == int(model[2:]):
+            version, normalized = "0." + version, True
     return {
         "filename": base,
-        "model": f"{m.group(1).upper()}{m.group(2)}" if m else None,
-        "version": ".".join(str(int(x)) for x in v.groups()) if v else None,
+        "model": model,
+        "version": version,
+        "version_normalized": normalized,
         "canfd": bool(re.search(r"(?i)can[-_ ]?fd", base)),
     }
 
@@ -81,15 +98,35 @@ def parse_version(text: Optional[str]) -> Optional[Tuple[int, ...]]:
     if not text:
         return None
     m = _VERSION_RE.search(text)
-    return tuple(int(x) for x in m.groups()) if m else None
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
 
 
 def compare_versions(a: Optional[str], b: Optional[str]) -> Optional[int]:
-    """a < b なら -1、等しければ 0、a > b なら 1。比較できなければ None。"""
+    """a < b なら -1、等しければ 0、a > b なら 1。比較できなければ None。
+
+    桁数の違う版数 (4 桁と 5 桁など) は体系が違うので比較しない。
+    """
     pa, pb = parse_version(a), parse_version(b)
-    if pa is None or pb is None:
+    if pa is None or pb is None or len(pa) != len(pb):
         return None
     return (pa > pb) - (pa < pb)
+
+
+def firmware_family(version: Optional[str]) -> Optional[str]:
+    """版数から、どの機種向けのファームウェアかを読み取る。
+
+    RobStride の版数は ``0.NN.x.y`` の NN が機種番号になっている。公式リリース
+    (V25.05.14〜V26.05.19) の .bin 33 件すべてでファイル名の機種と一致し、
+    RS05 のマニュアルも「固件更新至 0.5.0.13」と書いている。例:
+    ``0.0.3.36`` → RS00、``0.5.0.17`` → RS05、``0.10.0.6`` → RS10。
+
+    モータから読んだ版数に当てれば、**そのモータが今どの機種のファームウェアで
+    動いているか**が分かる。4 桁で先頭が 0 のもの以外は判定しない (EL05 など)。
+    """
+    parts = parse_version(version)
+    if parts and len(parts) == 4 and parts[0] == 0:
+        return f"RS{parts[1]:02d}"
+    return None
 
 
 def looks_like_intel_hex(data: bytes) -> bool:
@@ -104,10 +141,16 @@ class FirmwareCheck:
     packets: int
     file_model: Optional[str]
     file_version: Optional[str]
+    file_family: Optional[str]          # 版数から読んだ機種系統 (0.5.x.y → RS05)
     motor_model: Optional[str]
     current_version: Optional[str]
+    current_family: Optional[str]       # モータが今動かしているファームウェアの系統
+    sha256: str
+    official: Optional[bool]            # 公式配布物と一致 True / 不一致 False / カタログ外 None
+    latest: Optional[dict]              # その機種の最新 (カタログの確認日時点)
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -123,23 +166,46 @@ def packet_count(size: int) -> int:
     return (size + PACKET_SIZE - 1) // PACKET_SIZE
 
 
+def catalog_entry(filename: str) -> Optional[dict]:
+    """公式配布物のカタログから同名のファイルを探す。"""
+    name = (filename or "").lower()
+    return next((f for f in FIRMWARE_CATALOG["files"] if f["filename"].lower() == name), None)
+
+
+def latest_for(model: Optional[str]) -> Optional[dict]:
+    """その機種の最新ファームウェア (カタログの確認日時点)。"""
+    return next((f for f in FIRMWARE_CATALOG["files"] if model and f["model"] == model), None)
+
+
 def check_firmware(filename: str, data: bytes, motor_model: Optional[str],
                    current_version: Optional[str] = None) -> FirmwareCheck:
     """書き込んでよいファイルかを検査する。
 
     機種の取り違えはモータを壊しうる (電流制限・減速比などが機種ごとに違う) ので、
-    ファイル名の機種とモータの機種設定が食い違う場合は書き込ませない。
-    モータの機種は自動推定なので、推定が誤っていれば利用者が機種設定を直してから
-    書き込む、という運用にして「承知の上で上書き」の抜け道は作らない。
+    次のどれかが食い違えば書き込ませない。「承知の上で上書き」の抜け道は作らない。
+      * ファイル名の機種 と モータの機種設定
+      * ファイル名の機種 と ファイルの版数が示す機種系統 (改名されたファイル)
+      * ファイルの機種   と モータが今動かしているファームウェアの系統
+    公式配布物と同名なのに中身が違う (破損・改変) 場合も書き込ませない。
     """
     info = parse_firmware_filename(filename)
     size = len(data)
+    digest = hashlib.sha256(data).hexdigest()
+    file_family = firmware_family(info["version"])
+    current_family = firmware_family(current_version)
+    file_model = info["model"] or file_family
+    entry = catalog_entry(info["filename"])
+    latest = latest_for(file_model)
     chk = FirmwareCheck(
         filename=info["filename"], size=size, packets=packet_count(size),
-        file_model=info["model"], file_version=info["version"],
+        file_model=info["model"], file_version=info["version"], file_family=file_family,
         motor_model=(motor_model or None), current_version=current_version,
+        current_family=current_family, sha256=digest, official=None,
+        latest=dict(latest, checked_at=FIRMWARE_CATALOG["checked_at"],
+                    release=FIRMWARE_CATALOG["release"]) if latest else None,
     )
 
+    # --- ファイルそのもの ---
     if size == 0:
         chk.errors.append("ファイルが空です")
     elif size > MAX_FIRMWARE_SIZE:
@@ -153,21 +219,51 @@ def check_firmware(filename: str, data: bytes, motor_model: Optional[str],
     if info["canfd"]:
         chk.errors.append("CAN FD 版のファームウェアです。このツールと CAN 2.0 版のモータには使えません")
 
-    if info["model"] is None:
-        chk.warnings.append("ファイル名から機種を判別できません (公式の命名は rs05_0.0.3.22.bin の形式)。"
+    # --- 公式配布物との照合 ---
+    if entry is not None:
+        if entry["sha256"] == digest and entry["size"] == size:
+            chk.official = True
+            chk.notes.append(f"公式配布物 ({FIRMWARE_CATALOG['release']}) と一致しました (SHA-256)")
+        else:
+            chk.official = False
+            chk.errors.append("公式配布物と同じ名前ですが中身が一致しません (SHA-256)。"
+                              "ダウンロードの破損や改変の可能性があります。公式リリースから取り直してください")
+
+    # --- 機種 ---
+    if info["model"] and file_family and info["model"] != file_family:
+        chk.errors.append(f"ファイル名は {info['model']} 用ですが、版数 {info['version']} は "
+                          f"{file_family} 系のものです。改名されたファイルの可能性があります")
+    if file_model is None:
+        chk.warnings.append("ファイル名から機種を判別できません (公式の命名は rs05_0.5.0.17.bin の形式)。"
                             "対象機種であることを必ず確認してください")
     elif not chk.motor_model:
         chk.errors.append("モータの機種が未設定です。スキャン後の自動判別か、手動で機種を設定してください")
-    elif info["model"] != chk.motor_model:
-        chk.errors.append(f"ファイルは {info['model']} 用ですが、モータの機種設定は {chk.motor_model} です。"
+    elif file_model != chk.motor_model:
+        chk.errors.append(f"ファイルは {file_model} 用ですが、モータの機種設定は {chk.motor_model} です。"
                           "機種の自動判別が誤っている場合は、機種設定を正しく直してから再度選んでください")
+    if file_model and current_family and file_model != current_family:
+        chk.errors.append(f"モータは {current_family} 系のファームウェア ({current_version}) で動いています。"
+                          f"{file_model} 用のファイルは書き込めません。別の機種のモータを選んでいないか"
+                          "確認してください")
 
-    cmp = compare_versions(info["version"], current_version)
+    # --- 版数 ---
+    # 系統の違う版数どうし (0.5.0.6 と 0.0.3.36 など) を比べても意味がないので比べない
+    same_family = not (file_family and current_family and file_family != current_family)
+    cmp = compare_versions(info["version"], current_version) if same_family else None
     if cmp is not None:
         if cmp < 0:
             chk.warnings.append(f"ダウングレードです ({current_version} → {info['version']})")
         elif cmp == 0:
             chk.warnings.append(f"現在と同じ版数です ({current_version})")
+    renamed = bool(info["model"] and file_family and info["model"] != file_family)
+    if latest and entry is None and not renamed:
+        newer = compare_versions(latest["version"], info["version"])
+        if newer == 1:
+            chk.warnings.append(f"{FIRMWARE_CATALOG['checked_at']} 時点の最新は {latest['version']} です "
+                                f"({latest['filename']})")
+        elif newer == -1:
+            chk.notes.append(f"{FIRMWARE_CATALOG['checked_at']} 時点の一覧 ({latest['version']}) より新しい版です。"
+                             "公式配布物との照合はできません")
     return chk
 
 

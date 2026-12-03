@@ -13,12 +13,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend import params as P  # noqa: E402
+from backend.firmware_catalog import FIRMWARE_CATALOG  # noqa: E402
 from backend.models import DEFAULT_PROFILE, PROFILES  # noqa: E402
 
 OUT = Path(__file__).resolve().parent.parent / "webserial" / "tables.js"
 
 HEADER = """// 自動生成ファイル - 直接編集しないこと
-// backend/models.py と backend/params.py から生成:
+// backend/models.py / backend/params.py / backend/firmware_catalog.py から生成:
 //   python tools/gen_js_tables.py
 """
 
@@ -56,6 +57,8 @@ def main() -> None:
         + f"\nexport const PARAMS = {dump(params)};\n"
         + f"\nexport const GROUP_LABELS = {dump(P.GROUP_LABELS)};\n"
         + f"\nexport const RUN_MODE_CHOICES = {dump(P.RUN_MODE_CHOICES)};\n"
+        + "\n// RobStride 公式の最新ファームウェア (確認日時点)。sha256 は GitHub が公開している digest\n"
+        + f"export const FIRMWARE_CATALOG = {dump(FIRMWARE_CATALOG)};\n"
         + "\n// レンジのプレースホルダ (機種プロファイルで実行時に解決する)\n"
         + f"export const PLACEHOLDERS = {dump({'V_LIM': P.V_LIM, 'V_POS': P.V_POS, 'T_POS': P.T_POS, 'I_LIM': P.I_LIM, 'I_POS': P.I_POS})};\n",
         encoding="utf-8",

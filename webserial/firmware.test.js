@@ -6,12 +6,15 @@ import assert from 'node:assert/strict';
 import { CanFrame, CommType, VERSION_REQUEST, decodeVersion, isVersionFrame, packExtId, unpackExtId } from './protocol.js';
 import {
   FirmwareUpdater, MAX_FIRMWARE_SIZE, OtaAborted, OtaError, checkFirmware, chunk,
-  compareVersions, endPayload, infoPayload, packetCount, parseAck, parseFirmwareFilename,
+  compareVersions, endPayload, firmwareFamily, infoPayload, packetCount, parseAck,
+  parseFirmwareFilename, sha256Hex,
 } from './firmware.js';
+import { FIRMWARE_CATALOG } from './tables.js';
+import { createHash } from 'node:crypto';
 import { MotorClient } from './robstride.js';
 
 const HOST = 0xfd;
-const UID = Uint8Array.from([0x2e, 0x3b, 0x30, 0x21, 0x18, 0x31, 0xb6, 0x07]);   // 実機 RS05
+const UID = Uint8Array.from([0x2e, 0x3b, 0x30, 0x21, 0x18, 0x31, 0xb6, 0x07]);   // 実機 CAN_ID 1 (RS00 系)
 
 const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 const le = (n, bytes) => Uint8Array.from({ length: bytes }, (_, i) => (n >>> (8 * i)) & 0xff);
@@ -122,13 +125,20 @@ function run(device, image, opts = {}) {
 
 // --- ファイル名・検査 ------------------------------------------------------
 
-test('ファイル名から機種と版数を読む', () => {
+test('ファイル名から機種と版数を読む (実際の配布物と表記ゆれ)', () => {
   const cases = [
-    ['rs00_0.0.3.22.bin', 'RS00', '0.0.3.22'],
-    ['RS05-0.0.3.19.bin', 'RS05', '0.0.3.19'],
-    ['C:\\fw\\rs06_1.2.3.4.bin', 'RS06', '1.2.3.4'],
-    ['rs-05_0.0.3.20.bin', 'RS05', '0.0.3.20'],
-    ['el05_0.0.1.2.bin', 'EL05', '0.0.1.2'],
+    // V26.05.19 (2026-12-03 時点の最新)
+    ['rs00_0.0.3.36.bin', 'RS00', '0.0.3.36'],
+    ['rs03_0.3.1.50.bin', 'RS03', '0.3.1.50'],
+    ['rs05_0.5.0.17.bin', 'RS05', '0.5.0.17'],
+    ['rs06_0.6.0.18.bin', 'RS06', '0.6.0.18'],
+    ['rs10_0.10.0.6.bin', 'RS10', '0.10.0.6'],
+    ['el05_1.0.5.0.6.bin', 'EL05', '1.0.5.0.6'],
+    // 過去の表記ゆれ
+    ['rs00-0.0.3.27.bin', 'RS00', '0.0.3.27'],
+    ['EL05_1.0.5.0.4.bin', 'EL05', '1.0.5.0.4'],
+    ['rs03_3.1.30.bin', 'RS03', '0.3.1.30'],
+    ['C:\\fw\\rs06_0.6.0.4.bin', 'RS06', '0.6.0.4'],
     ['firmware.bin', null, null],
   ];
   for (const [name, model, version] of cases) {
@@ -136,38 +146,98 @@ test('ファイル名から機種と版数を読む', () => {
     assert.equal(info.model, model, name);
     assert.equal(info.version, version, name);
   }
-  assert.equal(parseFirmwareFilename('rs05_canfd_0.0.1.1.bin').canfd, true);
+  assert.equal(parseFirmwareFilename('rs05_3.1.30.bin').version, '3.1.30');   // 機種番号と違えば読み替えない
+  assert.equal(parseFirmwareFilename('rs05_canfd_0.5.0.1.bin').canfd, true);
+});
+
+test('版数の機種系統 (0.NN.x.y の NN が機種番号)', () => {
+  assert.equal(firmwareFamily('0.0.3.19'), 'RS00');
+  assert.equal(firmwareFamily('0.5.0.17'), 'RS05');
+  assert.equal(firmwareFamily('0.10.0.6'), 'RS10');
+  assert.equal(firmwareFamily('1.0.5.0.6'), null);
+  assert.equal(firmwareFamily(null), null);
 });
 
 test('版数の比較', () => {
-  assert.equal(compareVersions('0.0.3.19', '0.0.3.22'), -1);
-  assert.equal(compareVersions('0.0.3.22', '0.0.3.22'), 0);
-  assert.equal(compareVersions('0.5.0.13', '0.0.3.22'), 1);
-  assert.equal(compareVersions(null, '0.0.3.22'), null);
+  assert.equal(compareVersions('0.5.0.13', '0.5.0.17'), -1);
+  assert.equal(compareVersions('0.5.0.17', '0.5.0.17'), 0);
+  assert.equal(compareVersions('0.0.3.36', '0.0.3.19'), 1);
+  assert.equal(compareVersions(null, '0.5.0.17'), null);
+  assert.equal(compareVersions('1.0.5.0.6', '0.5.0.17'), null);
 });
 
 test('書き込めるファイルの検査', () => {
-  const ok = checkFirmware('rs05_0.0.3.22.bin', makeImage(1000), 'RS05', '0.0.3.19');
+  const ok = checkFirmware('rs05_0.5.0.20.bin', makeImage(1000), 'RS05', '0.5.0.13', 'x');
   assert.equal(ok.ok, true);
   assert.equal(ok.packets, 125);
+  assert.equal(ok.official, null);
+  assert.ok(ok.notes.some((n) => n.includes('より新しい版')));
 
   const bad = [
-    ['rs05_0.0.3.22.bin', new Uint8Array(0), 'RS05', '空'],
-    ['rs05_0.0.3.22.bin', new Uint8Array(MAX_FIRMWARE_SIZE + 1), 'RS05', '大きすぎ'],
-    ['rs05_0.0.3.22.hex', makeImage(64), 'RS05', '.bin'],
-    ['rs05_0.0.3.22.bin', new TextEncoder().encode(':1000000000100020D50100080D0100080F01000800\r\n'), 'RS05', 'Intel HEX'],
-    ['rs05_canfd_0.0.3.22.bin', makeImage(64), 'RS05', 'CAN FD'],
-    ['rs00_0.0.3.22.bin', makeImage(64), 'RS05', 'RS00 用'],
-    ['el05_0.0.3.22.bin', makeImage(64), 'RS05', 'EL05 用'],
-    ['rs05_0.0.3.22.bin', makeImage(64), null, '未設定'],
+    ['rs05_0.5.0.20.bin', new Uint8Array(0), 'RS05', '空'],
+    ['rs05_0.5.0.20.bin', new Uint8Array(MAX_FIRMWARE_SIZE + 1), 'RS05', '大きすぎ'],
+    ['rs05_0.5.0.20.hex', makeImage(64), 'RS05', '.bin'],
+    ['rs05_0.5.0.20.bin', new TextEncoder().encode(':1000000000100020D50100080D0100080F01000800\r\n'), 'RS05', 'Intel HEX'],
+    ['rs05_canfd_0.5.0.20.bin', makeImage(64), 'RS05', 'CAN FD'],
+    ['rs00_0.0.3.30.bin', makeImage(64), 'RS05', 'RS00 用'],
+    ['el05_1.0.5.0.9.bin', makeImage(64), 'RS05', 'EL05 用'],
+    ['rs10_0.10.0.9.bin', makeImage(64), 'RS05', 'RS10 用'],
+    ['rs05_0.5.0.20.bin', makeImage(64), null, '未設定'],
+    ['rs05_0.0.3.36.bin', makeImage(64), 'RS05', '改名'],
   ];
   for (const [name, data, model, needle] of bad) {
-    const chk = checkFirmware(name, data, model);
+    const chk = checkFirmware(name, data, model, null, 'x');
     assert.equal(chk.ok, false, name);
     assert.ok(chk.errors.some((e) => e.includes(needle)), `${name}: ${chk.errors}`);
   }
   assert.ok(checkFirmware('firmware.bin', makeImage(64), 'RS05').warnings.some((w) => w.includes('判別できません')));
-  assert.ok(checkFirmware('rs05_0.0.3.18.bin', makeImage(64), 'RS05', '0.0.3.19').warnings.some((w) => w.includes('ダウングレード')));
+  assert.ok(checkFirmware('rs05_0.5.0.12.bin', makeImage(64), 'RS05', '0.5.0.13').warnings.some((w) => w.includes('ダウングレード')));
+});
+
+test('モータが別系統のファームウェアで動いていれば書かせない', () => {
+  // 2026-12-03 の実機 CAN_ID 1 は RS00 系 0.0.3.19。機種設定を RS05 にしていても止める
+  const chk = checkFirmware('rs05_0.5.0.20.bin', makeImage(64), 'RS05', '0.0.3.19', 'x');
+  assert.equal(chk.ok, false);
+  assert.equal(chk.currentFamily, 'RS00');
+  assert.ok(chk.errors.some((e) => e.includes('RS00 系のファームウェア (0.0.3.19)')));
+});
+
+test('カタログより古い版なら最新版を案内する', () => {
+  const chk = checkFirmware('rs05_0.5.0.13.bin', makeImage(64), 'RS05', '0.5.0.6', 'x');
+  assert.ok(chk.warnings.some((w) => w.includes('最新は 0.5.0.17') && w.includes('rs05_0.5.0.17.bin')));
+  assert.equal(chk.latest.checkedAt, '2026-12-03');
+  assert.equal(chk.latest.release, 'V26.05.19');
+});
+
+test('公式配布物と一致・不一致', async () => {
+  const image = makeImage(3000);
+  const digest = await sha256Hex(image);
+  assert.equal(digest, createHash('sha256').update(image).digest('hex'));   // Web Crypto と一致
+  const fake = { ...FIRMWARE_CATALOG, files: [{ model: 'RS05', filename: 'rs05_0.5.0.17.bin', version: '0.5.0.17', size: image.length, sha256: digest, url: 'u' }] };
+  const good = checkFirmware('rs05_0.5.0.17.bin', image, 'RS05', '0.5.0.13', digest, fake);
+  assert.equal(good.ok, true);
+  assert.equal(good.official, true);
+  const broken = checkFirmware('rs05_0.5.0.17.bin', image, 'RS05', '0.5.0.13', '0'.repeat(64), fake);
+  assert.equal(broken.ok, false);
+  assert.equal(broken.official, false);
+  // 実カタログでも、公式名を名乗る偽データは弾かれる
+  const real = checkFirmware('rs05_0.5.0.17.bin', makeImage(98996), 'RS05', '0.5.0.13', await sha256Hex(makeImage(98996)));
+  assert.equal(real.official, false);
+  assert.equal(real.ok, false);
+});
+
+test('カタログ (2026-12-03 時点の最新 V26.05.19) の整合性', () => {
+  assert.equal(FIRMWARE_CATALOG.release, 'V26.05.19');
+  assert.equal(FIRMWARE_CATALOG.checked_at, '2026-12-03');
+  assert.equal(FIRMWARE_CATALOG.release_url, 'https://github.com/RobStride/Product_Information/releases/tag/V26.05.19');
+  for (const f of FIRMWARE_CATALOG.files) {
+    const info = parseFirmwareFilename(f.filename);
+    assert.equal(info.model, f.model, f.filename);
+    assert.equal(info.version, f.version, f.filename);
+    if (f.model.startsWith('RS')) assert.equal(firmwareFamily(f.version), f.model, f.filename);
+    assert.match(f.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(f.url.endsWith(`/releases/download/V26.05.19/${f.filename}`));
+  }
 });
 
 // --- フレーム ---------------------------------------------------------------
@@ -314,6 +384,7 @@ test('不正な入力は拒否する', () => {
 
 // --- 版数読出とクライアント経由の書き込み -----------------------------------
 
+// 実機 (2026-12-03, CAN_ID 1) の応答。0.0.3.19 は公式 V25.10.27 の rs00-0.0.3.19.bin と同じ = RS00 系
 const REAL_VERSION_FRAME = new CanFrame(0x020001fd, Uint8Array.from([0x00, 0xc4, 0x56, 0, 0, 3, 0x13, 0x07]));
 
 test('実機の版数応答を復号できる', () => {
@@ -417,4 +488,12 @@ test('ブートローダに留まったモータもやり直せる (停止に応
 test('何も応答しなければ書き込まない', async () => {
   const c = new MotorClient(new BusTransport([() => []]), { retries: 0, timeout: 10 });
   await assert.rejects(() => c.updateFirmware(1, makeImage(64), { retryPause: 0 }), /応答しません/);
+});
+
+test('系統の違う版数どうしは比べない', () => {
+  const cross = checkFirmware('rs00_0.0.3.30.bin', makeImage(64), 'RS05', '0.5.0.6', 'x');
+  assert.ok(!cross.warnings.some((w) => w.includes('ダウングレード') || w.includes('同じ版数')));
+  const renamed = checkFirmware('rs05_0.0.3.36.bin', makeImage(64), 'RS05', '0.5.0.6', 'x');
+  assert.ok(!renamed.warnings.some((w) => w.includes('最新は')));
+  assert.ok(renamed.errors.some((e) => e.includes('改名')));
 });

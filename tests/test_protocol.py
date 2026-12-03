@@ -328,3 +328,49 @@ def test_identify_uses_speed_to_narrow():
     keys = [c["key"] for c in identify(limit_spd=40.0)["candidates"]]
     assert "RS04" not in keys and "RS03" not in keys
     assert "RS01" in keys and "RS06" in keys
+
+
+def test_identify_prefers_firmware_family():
+    """モータ自身の版数 (0.NN.x.y) が示す系統を最優先にする。"""
+    from backend.models import identify
+    # 版数 0.0.3.19 (2026-12-03 に実機 CAN_ID 1 が返した値)。制限値だけでは決まらなくても RS00
+    r = identify(limit_torque=5.0, firmware_version="0.0.3.19")
+    assert r["best"]["key"] == "RS00" and r["confident"] is True
+    assert r["firmware_family"] == "RS00"
+    assert "0.0.3.19" in r["best"]["reason"]
+    # 制限値と版数がそろえば当然確定
+    r = identify(limit_torque=5.5, limit_spd=10.0, limit_cur=11.0, firmware_version="0.5.0.17")
+    assert r["best"]["key"] == "RS05" and r["confident"] is True
+
+
+def test_identify_flags_contradiction_between_firmware_and_limits():
+    """RS00 系の版数なのに RS00 では設定できない制限値 -> 版数を採るが確定扱いしない。"""
+    from backend.models import identify
+    r = identify(limit_torque=36.0, firmware_version="0.0.3.19")
+    assert r["best"]["key"] == "RS00"
+    assert r["confident"] is False
+    assert "矛盾" in r["best"]["reason"]
+
+
+def test_identify_not_confident_when_limits_match_another_model():
+    """RS00 系の版数なのに limit_torque が RS05 の T_MAX (5.5) とだけ一致 -> 版数を採るが確定扱いしない。
+
+    表示が RS05 の機体に RS00 用ファームウェアが入っている、といった食い違いを見逃さないため。
+    """
+    from backend.models import identify
+    r = identify(limit_torque=5.5, firmware_version="0.0.3.19")
+    assert r["best"]["key"] == "RS00"
+    assert r["confident"] is False
+    assert "RS05 の T_MAX" in r["best"]["reason"]
+    # 同じ T_MAX の機種が複数ある (RS01/RS02 = 17) 場合でも、版数の機種と一致していれば確定
+    r = identify(limit_torque=17.0, firmware_version="0.2.3.36")
+    assert r["best"]["key"] == "RS02" and r["confident"] is True
+
+
+def test_identify_unsupported_firmware_family():
+    """未対応機種 (RS10 系) の版数なら確定扱いせず、理由に明記する。"""
+    from backend.models import identify
+    r = identify(limit_torque=36.0, firmware_version="0.10.0.6")
+    assert r["confident"] is False
+    assert r["firmware_family"] == "RS10"
+    assert "未対応機種" in r["best"]["reason"]

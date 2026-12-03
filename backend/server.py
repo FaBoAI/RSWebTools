@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from . import params as P
 from .firmware import MAX_FIRMWARE_SIZE, OtaAborted, OtaError, check_firmware, compare_versions
+from .firmware_catalog import FIRMWARE_CATALOG
 from .models import PROFILES, get_profile, identify
 from .motor import BAUD_CODES, PROTOCOL_CODES, MotorClient, MotorError
 from .protocol import (
@@ -407,7 +408,16 @@ async def api_identify(motor_id: int):
             measured[name] = await _call(state.client.read_param, motor_id, index)
         except HTTPException:
             measured[name] = None
-    result = identify(**measured)
+    # 版数は動いているファームウェアの機種系統を示すので最優先の手がかりになる。
+    # ただし停止フレームを流用するため、動作許可中は読まない。
+    version = None
+    if not state.armed:
+        try:
+            v = await _call(state.client.read_version, motor_id)
+            version = v["version"] if v else None
+        except HTTPException:
+            version = None          # 版数が読めなくても制限値だけで推定を続ける
+    result = identify(**measured, firmware_version=version)
     result["motor_id"] = motor_id
     return result
 
@@ -659,6 +669,12 @@ async def api_firmware_start(motor_id: int, request: Request, filename: str):
     threading.Thread(target=_ota_worker, args=(motor_id, data, chk.as_dict()),
                      name="ota", daemon=True).start()
     return {"started": True, "check": chk.as_dict()}
+
+
+@app.get("/api/firmware/catalog")
+def api_firmware_catalog():
+    """RobStride 公式の最新ファームウェア一覧 (確認日・入手先・SHA-256)。"""
+    return FIRMWARE_CATALOG
 
 
 @app.get("/api/firmware")
