@@ -9,8 +9,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
-  # deploy-pages v4 以降は成果物の参照に actions: read が必要 (リリースノートに明記)。
-  # 無いと「No artifacts named "github-pages" were found」で失敗する。
+  # deploy-pages v4 以降は成果物の参照に actions: read を要求する (リリースノートに明記)
   actions: read
 
 concurrency:
@@ -18,10 +17,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # アップロードとデプロイを同じジョブで続けて行うと、成果物が一覧に反映される前に
+  # deploy-pages が問い合わせて「No artifacts named "github-pages" were found」になる
+  # ことがある (2026-12 に実際に発生: 作成の約 1 秒後に問い合わせて 0 件)。
+  # GitHub 公式のスターターワークフローと同じく build / deploy の 2 ジョブに分ける。
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -35,5 +35,13 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: webserial
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v5
