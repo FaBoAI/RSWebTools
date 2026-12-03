@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import params as P
+from .firmware import MAX_FIRMWARE_SIZE, OtaAborted, OtaError, check_firmware, compare_versions
 from .models import PROFILES, get_profile, identify
 from .motor import BAUD_CODES, PROTOCOL_CODES, MotorClient, MotorError
 from .protocol import (
@@ -23,6 +25,7 @@ from .protocol import (
     CommType,
     decode_fault_frame,
     decode_feedback,
+    is_version_frame,
     looks_like_frame,
 )
 from .transport import (
@@ -50,6 +53,9 @@ class AppState:
         self.log: List[dict] = []
         self.telemetry: Dict[int, dict] = {}
         self.armed = False          # 動作許可 (ソフトウェアインターロック)
+        # ファームウェア書き込みの状態。書き込み中は他の操作をすべて拒否する。
+        self.ota: dict = {"active": False, "state": "idle"}
+        self.ota_abort = threading.Event()
         self.transport.subscribe(self._on_event)
 
     # -- transport スレッドから呼ばれる ------------------------------------
@@ -91,6 +97,8 @@ class AppState:
     def _decode_rx(self, frame: CanFrame, ts: float) -> None:
         """フィードバック/故障フレームを解釈してテレメトリを更新する。"""
         try:
+            if is_version_frame(frame):
+                return    # 版数応答もタイプ 2 で来る。フィードバックとして復号しない
             if frame.comm_type in (CommType.FEEDBACK, CommType.ACTIVE_REPORT) \
                     and len(frame.data) >= 8:
                 pr = self.client.profile(frame.motor_id)
@@ -125,9 +133,11 @@ class AppState:
 
 _COMM_NAMES = {
     0x00: "デバイスID", 0x01: "運動制御", 0x02: "フィードバック", 0x03: "運転許可",
-    0x04: "停止", 0x06: "原点設定", 0x07: "CAN_ID変更", 0x11: "パラメータ読出",
-    0x12: "パラメータ書込", 0x15: "故障通知", 0x16: "保存", 0x17: "ボーレート変更",
-    0x18: "能動送信", 0x19: "プロトコル変更", 0x1A: "バージョン",
+    0x04: "停止/版数", 0x06: "原点設定", 0x07: "CAN_ID変更",
+    0x0B: "OTA開始", 0x0C: "OTA情報", 0x0D: "OTA転送", 0x0E: "OTA完了",
+    0x11: "パラメータ読出", 0x12: "パラメータ書込", 0x13: "文字列パラメータ",
+    0x15: "故障通知", 0x16: "保存", 0x17: "ボーレート変更",
+    0x18: "能動送信", 0x19: "プロトコル変更",
 }
 
 
@@ -232,6 +242,8 @@ class IndexScanReq(BaseModel):
 def _require_connection() -> None:
     if not state.transport.connected:
         raise HTTPException(409, "USB-CAN アダプタに接続されていません")
+    if state.ota.get("active"):
+        raise HTTPException(409, "ファームウェア書き込み中です。完了するまで他の操作はできません")
 
 
 def _require_armed() -> None:
@@ -273,6 +285,7 @@ def api_status():
         "armed": state.armed,
         "motor_models": state.client.motor_models,
         "telemetry": state.telemetry,
+        "ota": state.ota,
     }
 
 
@@ -288,6 +301,8 @@ def api_connect(req: ConnectReq):
 
 @app.post("/api/disconnect")
 def api_disconnect():
+    if state.ota.get("active"):
+        raise HTTPException(409, "ファームウェア書き込み中は切断できません。先に中止してください")
     state.armed = False
     state.transport.close()
     return api_status()
@@ -320,16 +335,27 @@ def api_arm(req: ArmReq):
 
 @app.post("/api/estop")
 def api_estop():
-    """非常停止。既知の全モータへ応答待ちなしで停止フレームを送る。"""
-    _require_connection()
+    """非常停止。既知の全モータへ応答待ちなしで停止フレームを送る。
+
+    ファームウェア書き込み中なら書き込みも中止する (書き込み中の機体には送らない)。
+    """
+    if not state.transport.connected:
+        raise HTTPException(409, "USB-CAN アダプタに接続されていません")
     state.armed = False
+    flashing = state.ota.get("motor_id") if state.ota.get("active") else None
+    if flashing is not None:
+        state.ota_abort.set()
     ids = set(state.telemetry) | set(state.client.motor_models)
+    stopped = []
     for motor_id in sorted(ids) or [0]:
+        if motor_id == flashing:
+            continue
         try:
             state.client.stop_nowait(motor_id)
+            stopped.append(motor_id)
         except TransportError:
             pass
-    return {"ok": True, "stopped": sorted(ids)}
+    return {"ok": True, "stopped": stopped, "ota_aborted": flashing is not None}
 
 
 # --------------------------------------------------------------------------
@@ -390,7 +416,9 @@ async def api_identify(motor_id: int):
 async def api_info(motor_id: int):
     _require_connection()
     info = await _call(state.client.get_device_id, motor_id)
-    version = await _call(state.client.read_version, motor_id)
+    version = None
+    if not state.armed:      # 版数読出は停止フレームを流用するため、動作許可中は行わない
+        version = await _call(state.client.read_version, motor_id)
     return {
         "motor_id": motor_id,
         "device": info.__dict__ if info else None,
@@ -515,6 +543,135 @@ async def api_protocol(motor_id: int, req: ProtocolReq):
     _require_connection()
     await _call(state.client.set_protocol, motor_id, req.protocol)
     return {"ok": True, "note": "モータの再電源投入後に反映されます"}
+
+
+# --------------------------------------------------------------------------
+# ファームウェア (版数読出・OTA 書き込み)
+# --------------------------------------------------------------------------
+
+@app.get("/api/motor/{motor_id}/version")
+async def api_version(motor_id: int):
+    """ファームウェア版数を読む。停止フレームを流用するため動作許可中は拒否する。"""
+    _require_connection()
+    if state.armed:
+        raise HTTPException(423, "版数の読み出しは停止フレームを使うため、動作許可を OFF にしてから行ってください")
+    v = await _call(state.client.read_version, motor_id)
+    if v is None:
+        raise HTTPException(502, f"CAN_ID {motor_id} から版数の応答がありません")
+    return v
+
+
+async def _firmware_check(motor_id: int, request: Request, filename: str):
+    data = await request.body()
+    if len(data) > MAX_FIRMWARE_SIZE * 2:
+        raise HTTPException(413, "ファイルが大きすぎます")
+    current = None
+    if not state.armed:
+        v = await _call(state.client.read_version, motor_id)
+        current = v["version"] if v else None
+    chk = check_firmware(filename, data, state.client.motor_models.get(motor_id), current)
+    return data, chk
+
+
+@app.post("/api/motor/{motor_id}/firmware/check")
+async def api_firmware_check(motor_id: int, request: Request, filename: str):
+    """書き込まずにファイルを検査する (UI で確認ダイアログを出す前に使う)。"""
+    _require_connection()
+    _, chk = await _firmware_check(motor_id, request, filename)
+    return chk.as_dict()
+
+
+def _ota_worker(motor_id: int, data: bytes, chk: dict) -> None:
+    def publish():
+        state._broadcast({"event": "ota", "data": dict(state.ota)})
+
+    def on_progress(p):
+        state.ota.update(p.as_dict())
+        state.ota["active"] = True
+        publish()
+
+    try:
+        state.client.update_firmware(motor_id, data, on_progress=on_progress, abort=state.ota_abort)
+        # 書き込み後はモータが再起動する。少し待ってから版数を読み直して確かめる。
+        state.ota.update(state="verifying", message="再起動後の版数を確認しています")
+        publish()
+        time.sleep(3.0)
+        new_version = None
+        deadline = time.time() + 20
+        while time.time() < deadline and new_version is None:
+            v = state.client.read_version(motor_id, timeout=0.3)
+            new_version = v["version"] if v else None
+            if new_version is None:
+                time.sleep(1.0)
+        expected = chk.get("file_version")
+        if new_version is None:
+            msg = "書き込みは完了しましたが、再起動後の応答を確認できませんでした。モータの電源を入れ直してください"
+            verified = False
+        elif expected and compare_versions(new_version, expected) != 0:
+            msg = f"書き込みは完了しましたが、版数が {new_version} でファイル名 ({expected}) と一致しません"
+            verified = False
+        else:
+            msg = f"書き込みが完了し、版数 {new_version} で起動したことを確認しました"
+            verified = True
+        state.ota.update(state="done", message=msg, new_version=new_version, verified=verified)
+    except OtaAborted:
+        pass    # 状態とメッセージは FirmwareUpdater が設定済み
+    except OtaError as exc:
+        state.ota.update(state="failed", message=str(exc))
+    except Exception as exc:     # 想定外の例外でも状態を残す
+        log.exception("ファームウェア書き込みで例外")
+        state.ota.update(state="failed", message=f"想定外のエラー: {exc}")
+    finally:
+        state.ota["active"] = False
+        publish()
+
+
+@app.post("/api/motor/{motor_id}/firmware", status_code=202)
+async def api_firmware_start(motor_id: int, request: Request, filename: str):
+    """ファームウェアを書き込む。本文は .bin の生バイト列、ファイル名はクエリで渡す。
+
+    書き込みはバックグラウンドで進み、進捗は WebSocket の ota イベントと
+    GET /api/firmware で取得できる。
+    """
+    _require_connection()
+    # await を挟む前に「書き込み中」を立てる。そうしないと同時に来た 2 つの要求が
+    # 両方ともガードを通り抜け、同じバスへ 2 本の書き込みが走りうる。
+    state.ota = {"active": True, "state": "checking", "motor_id": motor_id,
+                 "message": "ファイルを検査しています"}
+    try:
+        data, chk = await _firmware_check(motor_id, request, filename)
+    except BaseException:
+        state.ota = {"active": False, "state": "idle"}
+        raise
+    if not chk.ok:
+        state.ota = {"active": False, "state": "idle"}
+        raise HTTPException(400, {"message": "このファイルは書き込めません", "check": chk.as_dict()})
+
+    state.armed = False
+    state.ota_abort.clear()
+    state.ota = {
+        "active": True, "state": "preparing", "motor_id": motor_id,
+        "filename": chk.filename, "file_version": chk.file_version,
+        "old_version": chk.current_version, "done": 0, "total": chk.packets,
+        "resends": 0, "timeouts": 0, "message": "モータを停止しています", "elapsed": 0.0,
+    }
+    state._broadcast({"event": "ota", "data": dict(state.ota)})
+    threading.Thread(target=_ota_worker, args=(motor_id, data, chk.as_dict()),
+                     name="ota", daemon=True).start()
+    return {"started": True, "check": chk.as_dict()}
+
+
+@app.get("/api/firmware")
+def api_firmware_status():
+    return state.ota
+
+
+@app.post("/api/firmware/abort")
+def api_firmware_abort():
+    if not state.ota.get("active"):
+        raise HTTPException(409, "書き込み中ではありません")
+    state.ota_abort.set()
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------

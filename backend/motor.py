@@ -16,11 +16,14 @@ from . import params as P
 from .models import MotorProfile, get_profile
 from .protocol import (
     DEFAULT_HOST_ID,
+    VERSION_REQUEST,
     CanFrame,
     CommType,
     Feedback,
     decode_feedback,
+    decode_version,
     encode_motion_control,
+    is_version_frame,
     pack_ext_id,
 )
 from .transport import SerialTransport, TransportError
@@ -102,6 +105,9 @@ class MotorClient:
         def pred(f: CanFrame) -> bool:
             if f.comm_type != CommType.FEEDBACK or f.motor_id != motor_id:
                 return False
+            # 版数応答も通信タイプ 2 で返るので、フィードバックとして取り込まない
+            if is_version_frame(f):
+                return False
             return f.target_id == self.host_id if strict_host else True
         return pred
 
@@ -157,13 +163,17 @@ class MotorClient:
 
     def get_device_id(self, motor_id: int, timeout: float = 0.25) -> Optional[DeviceInfo]:
         """デバイス ID + 64bit MCU 固有 ID を取得 (通信タイプ 0)。"""
+        # 応答は bit15-8 = 送信元 CAN_ID、bit7-0 = 0xFE。複数台つながっていると
+        # 他機体の応答が混ざりうるので、送信元まで照合する。ここで取った MCU 固有 ID は
+        # OTA 開始の鍵になるため、取り違えると別の機体を書き換えかねない。
         f = self._request(CommType.GET_DEVICE_ID, self.host_id, motor_id, ZERO8,
-                          lambda fr: fr.comm_type == CommType.GET_DEVICE_ID,
+                          lambda fr: (fr.comm_type == CommType.GET_DEVICE_ID
+                                      and fr.motor_id == motor_id and len(fr.data) == 8),
                           "デバイス ID 取得", timeout=timeout, required=False)
         if f is None:
             return None
-        return DeviceInfo(motor_id=f.motor_id or motor_id,
-                          uid=f.data.hex().upper(), raw_id=f"{f.ext_id:08X}")
+        return DeviceInfo(motor_id=f.motor_id, uid=f.data.hex().upper(),
+                          raw_id=f"{f.ext_id:08X}")
 
     # -- パラメータ -------------------------------------------------------
     def read_param_raw(self, motor_id: int, index: int) -> bytes:
@@ -271,19 +281,19 @@ class MotorClient:
         data = _MAGIC + bytes([PROTOCOL_CODES[key], 0x00])
         self._send_only(CommType.SET_PROTOCOL, motor_id, data)
 
-    def read_version(self, motor_id: int) -> Optional[dict]:
-        """バージョン読出 (通信タイプ 26)。Byte0=0x00, Byte1=0xC4 を送る。"""
-        data = bytes([0x00, 0xC4]) + b"\x00" * 6
-        f = self._request(CommType.READ_VERSION, self.host_id, motor_id, data,
-                          lambda fr: fr.comm_type == CommType.READ_VERSION
-                          and fr.motor_id == motor_id,
-                          "バージョン読出", required=False)
-        if f is None or len(f.data) < 7:
-            return None
-        return {
-            "raw": f.data.hex().upper(),
-            "version": ".".join(str(b) for b in f.data[3:7]),
-        }
+    def read_version(self, motor_id: int, timeout: float = 0.5) -> Optional[dict]:
+        """ファームウェア版数を読む。
+
+        マニュアル上は「通信タイプ 4 (停止) + データ 00 C4」で、応答はタイプ 2 形式の
+        ``00 C4 56 v3 v4 v5 v6 xx``。**停止フレームを流用しているため、運転中の
+        モータが停止する可能性がある**。呼び出し側は動作許可が無効な状態で使うこと。
+        """
+        def pred(f: CanFrame) -> bool:
+            return is_version_frame(f) and f.motor_id == motor_id
+
+        f = self._request(CommType.STOP, self.host_id, motor_id, VERSION_REQUEST, pred,
+                          "版数読出", timeout=timeout, required=False)
+        return decode_version(f) if f is not None else None
 
     # -- 運動制御 ---------------------------------------------------------
     def motion_control(self, motor_id: int, torque: float, position: float,
@@ -305,6 +315,45 @@ class MotorClient:
                 self.timeout,
             )
         return self._decode_fb(f) if f is not None else None
+
+    # -- ファームウェア更新 -------------------------------------------------
+    def update_firmware(self, motor_id: int, data: bytes, *, on_progress=None, abort=None,
+                        **updater_options) -> dict:
+        """モータを停止し、MCU 固有 ID を取り直してから OTA で書き込む。
+
+        書き込み中はクライアントのロックを握り続け、他の要求が割り込まないようにする。
+        """
+        from .firmware import OTA_HOST_ID, FirmwareUpdater, OtaError
+
+        with self._lock:
+            # 1) 停止 (運転中なら Reset モードへ落とす)。
+            #    ただし中断した書き込みをやり直す場合、モータはブートローダに留まっていて
+            #    停止コマンドには応答しない。ここで応答を必須にすると復旧できなくなるので、
+            #    停止の応答が無くても次のデバイス ID 取得が通れば続行する。
+            try:
+                self.stop(motor_id)
+            except NoResponse:
+                log.info("CAN_ID %d が停止に応答しません (ブートローダ中の可能性)", motor_id)
+
+            # 2) MCU 固有 ID を取り直す (キャッシュは使わない)。これが取れなければ書かない。
+            saved_host = self.host_id
+            self.host_id = OTA_HOST_ID
+            try:
+                info = self.get_device_id(motor_id, timeout=0.5)
+            finally:
+                self.host_id = saved_host
+            if info is None:
+                raise OtaError(f"CAN_ID {motor_id} が応答しません (MCU 固有 ID を取得できません)。"
+                               "書き込みを中止しました")
+
+            # 3) 書き込み
+            updater = FirmwareUpdater(self.transport, motor_id, data,
+                                      uid=bytes.fromhex(info.uid), on_progress=on_progress,
+                                      abort=abort, **updater_options)
+            progress = updater.run()
+            result = progress.as_dict()
+            result["uid"] = info.uid
+            return result
 
     # -- 探索 -------------------------------------------------------------
     def scan(self, start: int = 0, end: int = 127, gap: float = 0.008,

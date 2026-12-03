@@ -2,10 +2,11 @@
 // backend/transport.py + backend/motor.py の移植。
 
 import {
-  CanFrame, CommType, DEFAULT_HOST_ID, FrameParser, PARAMS_BY_INDEX,
-  decodeFeedback, decodeValue, encodeFrame, encodeMotionControl, encodeValue,
-  getProfile, packExtId,
+  CanFrame, CommType, DEFAULT_HOST_ID, FrameParser, PARAMS_BY_INDEX, VERSION_REQUEST,
+  decodeFeedback, decodeValue, decodeVersion, encodeFrame, encodeMotionControl, encodeValue,
+  getProfile, isVersionFrame, packExtId,
 } from './protocol.js';
+import { FirmwareUpdater, OTA_HOST_ID, OtaError } from './firmware.js';
 import { PARAMS } from './tables.js';
 
 export const DEFAULT_BAUDRATE = 921600;
@@ -44,6 +45,9 @@ export class WebSerialTransport {
     this.baudRate = DEFAULT_BAUDRATE;
     this.lastError = null;
     this._reading = false;
+    // ここに含まれる通信タイプは購読者 (ログ・画面) へ流さない。
+    // ファームウェア転送のように数万フレームを流す処理で UI が固まるのを防ぐ。
+    this.muteTypes = new Set();
   }
 
   get connected() { return this.port !== null; }
@@ -140,14 +144,15 @@ export class WebSerialTransport {
       if (!w.done && w.predicate(frame)) { w.done = true; w.resolve(frame); break; }
     }
     this.waiters = this.waiters.filter((w) => !w.done);
-    this._publish('rx', frame);
+    if (!this.muteTypes.has(frame.commType)) this._publish('rx', frame);
   }
 
   async sendFrame(extId, data, extended = true) {
     if (!this.connected) throw new MotorError('シリアルポートが開かれていません');
     await this.writer.write(encodeFrame(extId, data, extended));
     this.txCount += 1;
-    this._publish('tx', new CanFrame(extId, Uint8Array.from(data), extended));
+    const frame = new CanFrame(extId, Uint8Array.from(data), extended);
+    if (!this.muteTypes.has(frame.commType)) this._publish('tx', frame);
   }
 
   async sendRaw(bytes) {
@@ -207,7 +212,9 @@ export class MotorClient {
    * そのため運動制御では宛先の一致を要求しない。
    */
   _feedbackPredicate(motorId, strictHost = true) {
+    // 版数応答も通信タイプ 2 で返るので、フィードバックとして取り込まない
     return (f) => f.commType === CommType.FEEDBACK && f.motorId === motorId
+      && !isVersionFrame(f)
       && (!strictHost || f.targetId === this.hostId);
   }
 
@@ -257,11 +264,16 @@ export class MotorClient {
     return { motorId: newId, uid: hexOf(f.data), rawId: f.idHex };
   }
 
+  /**
+   * デバイス ID と 64bit MCU 固有 ID を取得する。
+   * 複数台つながっていると他機体の応答が混ざりうるので送信元まで照合する。
+   * ここで取った固有 ID は OTA 開始の鍵になるため、取り違えると別の機体を書き換えかねない。
+   */
   async getDeviceId(motorId, timeout = 250) {
     const f = await this._request(CommType.GET_DEVICE_ID, this.hostId, motorId, ZERO8,
-      (fr) => fr.commType === CommType.GET_DEVICE_ID, 'デバイス ID 取得',
-      { timeout, required: false });
-    return f ? { motorId: f.motorId || motorId, uid: hexOf(f.data), rawId: f.idHex } : null;
+      (fr) => fr.commType === CommType.GET_DEVICE_ID && fr.motorId === motorId && fr.data.length === 8,
+      'デバイス ID 取得', { timeout, required: false });
+    return f ? { motorId: f.motorId, uid: hexOf(f.data), uidBytes: Uint8Array.from(f.data), rawId: f.idHex } : null;
   }
 
   async readParamRaw(motorId, index) {
@@ -338,14 +350,35 @@ export class MotorClient {
       Uint8Array.from([...MAGIC, code, 0]));
   }
 
-  async readVersion(motorId) {
-    const data = new Uint8Array(8);
-    data[0] = 0x00; data[1] = 0xc4;
-    const f = await this._request(CommType.READ_VERSION, this.hostId, motorId, data,
-      (fr) => fr.commType === CommType.READ_VERSION && fr.motorId === motorId,
-      'バージョン読出', { required: false });
-    if (!f || f.data.length < 7) return null;
-    return { raw: hexOf(f.data), version: Array.from(f.data.slice(3, 7)).join('.') };
+  /**
+   * ファームウェア版数を読む。マニュアル上は「通信タイプ 4 (停止) + 00 C4」で、
+   * 応答はタイプ 2 形式。停止フレームを流用しているため、運転中のモータが停止する
+   * 可能性がある。動作許可が無効な状態で使うこと。
+   */
+  async readVersion(motorId, timeout = 500) {
+    const f = await this._request(CommType.STOP, this.hostId, motorId, VERSION_REQUEST,
+      (fr) => isVersionFrame(fr) && fr.motorId === motorId, '版数読出',
+      { timeout, required: false });
+    return f ? decodeVersion(f) : null;
+  }
+
+  /**
+   * モータを停止し、MCU 固有 ID を取り直してから OTA で書き込む。
+   * 中断した書き込みのやり直しではモータがブートローダに留まっていて停止に応答しないため、
+   * 停止の応答は必須にせず、デバイス ID が取れれば続行する。
+   */
+  async updateFirmware(motorId, data, opts = {}) {
+    try { await this.stop(motorId); } catch { /* ブートローダ中の可能性。次で確認する */ }
+    const saved = this.hostId;
+    this.hostId = OTA_HOST_ID;
+    let info;
+    try { info = await this.getDeviceId(motorId, 500); } finally { this.hostId = saved; }
+    if (!info) {
+      throw new OtaError(`CAN_ID ${motorId} が応答しません (MCU 固有 ID を取得できません)。書き込みを中止しました`);
+    }
+    const updater = new FirmwareUpdater(this.transport, motorId, data, { ...opts, uid: info.uidBytes });
+    const result = await updater.run();
+    return { ...result, uid: info.uid };
   }
 
   async motionControl(motorId, { torque = 0, position = 0, velocity = 0, kp = 0, kd = 0 },

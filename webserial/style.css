@@ -227,3 +227,29 @@ tr:last-child td{border-bottom:none}
 .mright{display:flex; align-items:center; gap:5px; flex-shrink:0}
 .mright .badge{font-size:10px; padding:2px 7px}
 .mangle{font-family:ui-monospace,Menlo,monospace; font-size:10.5px; color:var(--fg-dim)}
+
+/* ---------- ファームウェア ---------- */
+.fw-card{border-color:#4a3c22}
+.fw-grid{display:grid; grid-template-columns:minmax(220px,1fr) 2fr; gap:20px}
+@media (max-width:760px){.fw-grid{grid-template-columns:1fr}}
+.fw-current dd{font-size:14px}
+.fw-check{border-radius:8px; padding:9px 12px; font-size:12.5px; margin:8px 0; line-height:1.6}
+.fw-check.ok{background:#14301f; border:1px solid #2f6b52; color:#bff0d6}
+.fw-check.ng{background:#3a1614; border:1px solid #7a2f29; color:#ffc9c4}
+.fw-check ul{margin:4px 0 0; padding-left:18px}
+.fw-check .warn-item{color:#ffd9a3}
+.fw-check dl{display:grid; grid-template-columns:auto 1fr; gap:2px 12px; margin:0 0 6px}
+.fw-check dt{color:var(--fg-mute)} .fw-check dd{margin:0; font-family:ui-monospace,Menlo,monospace}
+.fw-progress{margin-top:12px}
+.fw-bar{height:10px; border-radius:5px}
+.fw-bar > div{transition:width .2s}
+.fw-stats{font-family:ui-monospace,Menlo,monospace; font-size:12px; color:var(--fg-dim); margin-top:6px}
+.fw-msg{font-size:12.5px; margin-top:6px}
+.fw-msg.ok{color:var(--ok)} .fw-msg.ng{color:var(--danger)} .fw-msg.warn{color:var(--warn)}
+.fw-notes{margin-top:14px; font-size:12px; color:var(--fg-dim)}
+.fw-notes summary{cursor:pointer; color:var(--warn)}
+.fw-notes ul{margin:8px 0 0; padding-left:18px; line-height:1.7}
+.fw-notes code{background:var(--bg-2); padding:1px 4px; border-radius:3px}
+.fw-notes a{color:var(--accent)}
+.mver{font-size:10px; color:var(--fg-mute); font-family:ui-monospace,Menlo,monospace}
+body.ota-active .tabs .tab:not([data-tab="device"]){opacity:.4; pointer-events:none}

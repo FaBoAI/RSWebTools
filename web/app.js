@@ -29,9 +29,26 @@ async function api(path, opts = {}) {
   });
   let payload = null;
   try { payload = await res.json(); } catch { /* 本文なし */ }
-  if (!res.ok) {
-    throw new Error((payload && (payload.detail || payload.message)) || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw apiError(res, payload);
+  return payload;
+}
+
+function apiError(res, payload) {
+  const d = payload && payload.detail;
+  const msg = (d && typeof d === 'object' ? d.message : d) || payload?.message || `HTTP ${res.status}`;
+  const err = new Error(msg);
+  err.detail = d;
+  return err;
+}
+
+/** バイナリ (ファームウェア) を本文として送る */
+async function apiBinary(path, data) {
+  const res = await fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: data,
+  });
+  let payload = null;
+  try { payload = await res.json(); } catch { /* 本文なし */ }
+  if (!res.ok) throw apiError(res, payload);
   return payload;
 }
 
@@ -69,6 +86,9 @@ const S = {
   streamTimer: null,
   statusTimer: null,
   ws: null,
+  versions: {},        // motorId -> ファームウェア版数
+  fw: null,            // 選択中のファームウェア {name, data, check}
+  ota: null,           // サーバーで進行中の書き込み (active の間だけ値を持つ)
 };
 
 // =========================================================================
@@ -85,7 +105,8 @@ function connectWs() {
     else if (msg.event === 'fault') {
       const d = msg.data;
       if (d.faults.length) toast(`故障通知 (ID ${d.motor_id}): ${d.faults.join(' / ')}`, 'err');
-    } else if (msg.event === 'hello') applyStatus(msg.status);
+    } else if (msg.event === 'ota') applyOta(msg.data);
+    else if (msg.event === 'hello') applyStatus(msg.status);
   };
   ws.onclose = () => setTimeout(connectWs, 1500);
   // keepalive
@@ -138,6 +159,7 @@ function applyStatus(st) {
     $('baudSelect').value = String(st.baudrate);
   }
   if (st.last_error && !wasConnected) toast(`シリアルエラー: ${st.last_error}`, 'err');
+  if (st.ota && st.ota.active) applyOta(st.ota);   // 書き込み中にページを開き直した場合
   updateEnabled();
   // 接続中は TX/RX カウンタと ARM 状態をサーバから定期取得する
   if (st.connected && !S.statusTimer) {
@@ -182,6 +204,21 @@ function updateEnabled() {
 
   ['enableBtn', 'motionSendBtn', 'motionStreamBtn'].forEach((id) => set(id, arm));
   document.querySelectorAll('.cmd-input').forEach((n) => { n.disabled = !arm; });
+
+  // ファームウェア
+  set('fwReadBtn', m && !S.armed);
+  set('fwFile', m);
+  set('fwStartBtn', m && !S.armed && Boolean(S.fw?.check?.ok));
+
+  // 書き込み中は中止と非常停止以外を一切触らせない (サーバー側も 409 で拒否する)
+  if (S.ota) {
+    document.querySelectorAll('button, input, select').forEach((n) => {
+      if (n.id !== 'fwAbortBtn' && n.id !== 'estopBtn') n.disabled = true;
+    });
+  }
+  document.body.classList.toggle('ota-active', Boolean(S.ota));
+  $('fwAbortBtn').hidden = !S.ota;
+  $('fwAbortBtn').disabled = !S.ota;
 }
 
 // =========================================================================
@@ -201,6 +238,7 @@ function renderMotorList() {
     const model = el('span', 'mmodel', modelOf(m.motor_id) + (m.guessed ? ' (推定)' : ''));
     if (m.guessReason) model.title = m.guessReason;
     left.appendChild(model);
+    if (S.versions[m.motor_id]) left.appendChild(el('span', 'mver', `FW ${S.versions[m.motor_id]}`));
     li.appendChild(left);
 
     const t = S.telemetry[m.motor_id];
@@ -233,7 +271,150 @@ async function selectMotor(id) {
   renderRunModes();
   renderMotionGrid();
   renderParams();
+  renderFirmware();
+  // 選択済みのファイルは前のモータ向けの検査結果なので、捨ててから検査し直す
+  if (S.fw) {
+    S.fw.check = null;
+    renderFirmwareCheck();
+    checkSelectedFirmware();
+  }
   updateEnabled();
+}
+
+/** 検出した全機体の版数を読む (停止フレームを流用するため動作許可中は読まない) */
+async function readVersions() {
+  if (S.armed) return;
+  for (const m of S.motors) {
+    try {
+      const v = await api(`/api/motor/${m.motor_id}/version`);
+      S.versions[m.motor_id] = v.version;
+    } catch { /* 版数に応答しない個体は表示しないだけ */ }
+  }
+  renderMotorList();
+}
+
+// =========================================================================
+// ファームウェア
+// =========================================================================
+const OTA_STATE_LABELS = {
+  checking: '検査中', preparing: '準備中', starting: 'OTA 開始', info: 'ファイル情報',
+  transferring: '書き込み中', finishing: '完了通知', verifying: '起動確認',
+  done: '完了', failed: '失敗', aborted: '中止',
+};
+const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+
+function renderFirmware() {
+  const id = S.motorId;
+  $('fwCurrent').textContent = id !== null ? (S.versions[id] ?? '未取得') : '–';
+  $('fwModel').textContent = id !== null ? modelOf(id) : '–';
+  renderFirmwareCheck();
+}
+
+function renderFirmwareCheck() {
+  const box = $('fwCheck');
+  const c = S.fw?.check;
+  if (!c) { box.hidden = true; return; }
+  box.hidden = false;
+  box.className = `fw-check ${c.ok ? 'ok' : 'ng'}`;
+  box.innerHTML = '';
+  const dl = el('dl');
+  [['ファイル', c.filename],
+   ['サイズ', `${c.size.toLocaleString()} バイト / ${c.packets.toLocaleString()} パケット`],
+   ['ファイルの機種', c.file_model ?? '判別できません'],
+   ['版数', `${c.current_version ?? '不明'} → ${c.file_version ?? '不明'}`]].forEach(([k, v]) => {
+    dl.appendChild(el('dt', null, k));
+    dl.appendChild(el('dd', null, v));
+  });
+  box.appendChild(dl);
+  if (c.ok && !c.warnings.length) box.appendChild(el('div', null, '書き込めます'));
+  const ul = el('ul');
+  c.errors.forEach((e) => ul.appendChild(el('li', null, e)));
+  c.warnings.forEach((w) => ul.appendChild(el('li', 'warn-item', w)));
+  if (ul.children.length) box.appendChild(ul);
+}
+
+/** 選択中のファイルをサーバーで検査する (機種・版数が変わったときも呼ぶ) */
+async function checkSelectedFirmware() {
+  if (!S.fw || S.motorId === null) return;
+  try {
+    S.fw.check = await apiBinary(
+      `/api/motor/${S.motorId}/firmware/check?filename=${encodeURIComponent(S.fw.name)}`, S.fw.data);
+    if (S.fw.check.current_version) S.versions[S.motorId] = S.fw.check.current_version;
+  } catch (e) {
+    S.fw.check = null;
+    toast(`ファイルの検査に失敗: ${e.message}`, 'err');
+  }
+  renderFirmware();
+  renderMotorList();
+  updateEnabled();
+}
+
+function renderOta(p) {
+  $('fwProgress').hidden = false;
+  const done = p.done ?? 0;
+  const total = p.total ?? 0;
+  const elapsed = p.elapsed ?? 0;
+  const pct = total ? (100 * done) / total : 0;
+  $('fwBar').style.width = `${pct.toFixed(1)}%`;
+  const eta = p.state === 'transferring' && done > 0 ? ` · 残り約 ${mmss((elapsed / done) * (total - done))}` : '';
+  $('fwStats').textContent = `${OTA_STATE_LABELS[p.state] ?? p.state}  `
+    + `${done.toLocaleString()} / ${total.toLocaleString()} パケット (${pct.toFixed(1)}%)`
+    + ` · 経過 ${mmss(elapsed)}${eta} · 再送要求 ${p.resends ?? 0} · ACK 欠落 ${p.timeouts ?? 0}`;
+  const msg = $('fwMsg');
+  msg.textContent = p.message ?? '';
+  msg.className = `fw-msg ${p.state === 'done' ? (p.verified === false ? 'warn' : 'ok')
+    : (p.state === 'failed' || p.state === 'aborted') ? 'ng' : ''}`;
+}
+
+const warnUnload = (e) => { e.preventDefault(); e.returnValue = ''; };
+
+/** サーバーから届いた書き込み状態を画面へ反映する */
+function applyOta(o) {
+  if (!o || o.state === 'idle') return;
+  const wasActive = Boolean(S.ota);
+  renderOta(o);
+  if (o.active) {
+    if (!wasActive) {
+      stopStream();
+      window.addEventListener('beforeunload', warnUnload);
+    }
+    S.ota = o;
+  } else {
+    S.ota = null;
+    window.removeEventListener('beforeunload', warnUnload);
+    if (wasActive) {
+      if (o.new_version && o.motor_id !== undefined) S.versions[o.motor_id] = o.new_version;
+      renderMotorList();
+      renderFirmware();
+      const kind = o.state === 'done' ? (o.verified ? 'ok' : 'warn') : 'err';
+      toast(o.message, kind);
+      checkSelectedFirmware();
+    }
+  }
+  updateEnabled();
+}
+
+async function startFirmwareUpdate() {
+  const id = S.motorId;
+  const fw = S.fw;
+  if (id === null || !fw?.check?.ok) return;
+  const c = fw.check;
+  const answer = prompt(
+    `ファームウェアを書き込みます。\n\n`
+    + `  対象: CAN_ID ${id} (${modelOf(id)})\n`
+    + `  ファイル: ${c.filename}\n`
+    + `  版数: ${c.current_version ?? '不明'} → ${c.file_version ?? '不明'}\n`
+    + `${c.warnings.length ? `\n注意:\n  ${c.warnings.join('\n  ')}\n` : ''}`
+    + `\n書き込み中は USB とモータの電源を抜かないでください。\n`
+    + `続けるには対象の CAN_ID (${id}) を入力してください。`);
+  if (answer === null) return;
+  if (answer.trim() !== String(id)) { toast('CAN_ID が一致しないため中止しました', 'warn'); return; }
+  try {
+    await apiBinary(`/api/motor/${id}/firmware?filename=${encodeURIComponent(fw.name)}`, fw.data);
+  } catch (e) {
+    const errors = e.detail?.check?.errors;
+    toast(`書き込みを開始できません: ${errors?.length ? errors.join(' / ') : e.message}`, 'err');
+  }
 }
 
 /**
@@ -647,7 +828,8 @@ function wire() {
       S.armed = false;
       $('armToggle').checked = false;
       updateEnabled();
-      toast(`非常停止を送信しました (ID: ${d.stopped.join(', ') || 'なし'})`, 'warn');
+      toast(`非常停止を送信しました (ID: ${d.stopped.join(', ') || 'なし'})`
+        + (d.ota_aborted ? ' / ファームウェア書き込みを中止しました' : ''), 'warn');
     } catch (e) { toast(e.message, 'err'); }
   };
 
@@ -663,6 +845,7 @@ function wire() {
       renderMotorList();
       if (d.motors.length) {
         await identifyAll();
+        await readVersions();
         await selectMotor(d.motors[0].motor_id);
         const models = S.motors.map((m) => `${m.motor_id}:${modelOf(m.motor_id)}`).join(', ');
         toast(`${d.motors.length} 台を検出しました (${models})`, 'ok');
@@ -681,6 +864,7 @@ function wire() {
     S.models[S.motorId] = model;
     S.motors = S.motors.map((m) => (m.motor_id === S.motorId ? { ...m, guessed: false } : m));
     await selectMotor(S.motorId);
+    await checkSelectedFirmware();
     toast(`CAN_ID ${S.motorId} の機種を ${model} に設定しました`);
   };
 
@@ -751,6 +935,32 @@ function wire() {
     } catch (e) { toast(e.message, 'err'); ev.target.checked = !ev.target.checked; }
   };
 
+  $('fwReadBtn').onclick = async () => {
+    try {
+      const v = await api(`/api/motor/${S.motorId}/version`);
+      S.versions[S.motorId] = v.version;
+      renderMotorList();
+      renderFirmware();
+      toast(`CAN_ID ${S.motorId} のファームウェアは ${v.version} です`, 'ok');
+      checkSelectedFirmware();
+    } catch (e) { toast(`版数の読み出し失敗: ${e.message}`, 'err'); }
+  };
+
+  $('fwFile').onchange = async (ev) => {
+    const file = ev.target.files[0];
+    if (!file) { S.fw = null; renderFirmwareCheck(); updateEnabled(); return; }
+    S.fw = { name: file.name, data: new Uint8Array(await file.arrayBuffer()), check: null };
+    await checkSelectedFirmware();
+  };
+
+  $('fwStartBtn').onclick = startFirmwareUpdate;
+  $('fwAbortBtn').onclick = async () => {
+    try {
+      await api('/api/firmware/abort', { method: 'POST' });
+      toast('書き込みを中止しています…', 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
   $('infoBtn').onclick = async () => {
     try {
       const d = await api(`/api/motor/${S.motorId}/info`);
@@ -761,8 +971,9 @@ function wire() {
         ['機種 (UI 設定)', modelOf(S.motorId)],
         ['MCU 固有 ID', d.device ? d.device.uid : '取得できません'],
         ['応答 ID', d.device ? d.device.raw_id : '—'],
-        ['ファームウェア', d.version ? d.version.version : '取得できません'],
+        ['ファームウェア', d.version ? d.version.version : (S.armed ? '動作許可中は読み出しません' : '取得できません')],
       ];
+      if (d.version) { S.versions[S.motorId] = d.version.version; renderMotorList(); renderFirmware(); }
       rows.forEach(([k, v]) => { dl.appendChild(el('dt', null, k)); dl.appendChild(el('dd', null, String(v))); });
     } catch (e) { toast(`情報取得失敗: ${e.message}`, 'err'); }
   };

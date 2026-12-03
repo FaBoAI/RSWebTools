@@ -52,6 +52,10 @@ def list_serial_ports() -> List[dict]:
     ports = []
     for p in list_ports.comports():
         chip = _KNOWN_USB_SERIAL.get((p.vid, p.pid)) if p.vid is not None else None
+        # ドライバによっては VID/PID が取れないので、デバイス名でも判定する。
+        # macOS で推奨する WCH 公式ドライバは /dev/cu.wchusbserial* を作る。
+        if chip is None and "wchusbserial" in p.device:
+            chip = "CH34x (WCH)"
         ports.append({
             "device": p.device,
             "description": p.description or "",
@@ -83,6 +87,10 @@ class SerialTransport:
         self.tx_count = 0
         self.junk_count = 0
         self.last_error: Optional[str] = None
+        #: ここに含まれる通信タイプは購読者 (ログ・画面) へ流さない。
+        #: ファームウェア転送のように数万フレームを流す処理で UI が固まるのを防ぐ。
+        #: 応答待ち (waiter) との照合には影響しない。
+        self.mute_types: set = set()
 
     # -- 接続管理 ---------------------------------------------------------
     @property
@@ -156,7 +164,9 @@ class SerialTransport:
             except serial.SerialException as exc:
                 raise TransportError(f"送信に失敗しました: {exc}") from exc
         self.tx_count += 1
-        self._publish("tx", CanFrame(ext_id=ext_id, data=bytes(data), extended=extended))
+        frame = CanFrame(ext_id=ext_id, data=bytes(data), extended=extended)
+        if frame.comm_type not in self.mute_types:
+            self._publish("tx", frame)
 
     def send_raw(self, raw: bytes) -> None:
         """AT コマンドなど、CAN フレーム以外のバイト列をそのまま送る。"""
@@ -190,14 +200,16 @@ class SerialTransport:
             if ser is None:
                 break
             try:
-                chunk = ser.read(256)
+                # pyserial の read(n) は「n バイト揃うかタイムアウトまで」戻らない。
+                # read(256) にすると 17 バイトの応答でも毎回 50ms 待たされ、
+                # 1 往復が ~52ms になっていた (ファームウェア書き込みでは致命的)。
+                # 最初の 1 バイトだけ待ち、あとは届いている分を即座に読む。
+                chunk = ser.read(1)
                 if not chunk:
-                    # timeout=0.05 なので空読みは正常。取りこぼし分を追加取得。
-                    waiting = ser.in_waiting
-                    if waiting:
-                        chunk = ser.read(waiting)
-                    else:
-                        continue
+                    continue          # タイムアウト (無通信) は正常
+                waiting = ser.in_waiting
+                if waiting:
+                    chunk += ser.read(waiting)
             except serial.SerialException as exc:
                 self.last_error = str(exc)
                 self._publish("error", f"受信エラー: {exc}")
@@ -222,7 +234,8 @@ class SerialTransport:
                     w.frame = frame
                     w.event.set()
                     break
-        self._publish("rx", frame)
+        if frame.comm_type not in self.mute_types:
+            self._publish("rx", frame)
 
 
 def wait_for_settle(seconds: float = 0.05) -> None:

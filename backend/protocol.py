@@ -32,19 +32,23 @@ class CommType(IntEnum):
 
     GET_DEVICE_ID = 0x00      # デバイス ID / MCU 固有 ID 取得
     MOTION_CONTROL = 0x01     # 運動制御モード指令
-    FEEDBACK = 0x02           # モータフィードバック
+    FEEDBACK = 0x02           # モータフィードバック (版数応答もこの形式で返る)
     ENABLE = 0x03             # 運転許可
-    STOP = 0x04               # 停止 (Byte0=1 で故障クリア)
+    STOP = 0x04               # 停止 (Byte0=1 で故障クリア / Byte0-1=00 C4 で版数読出)
     SET_ZERO = 0x06           # 機械原点設定
     SET_CAN_ID = 0x07         # CAN_ID 変更 (即時反映)
+    OTA_START = 0x0B          # OTA 開始 (データ = 64bit MCU 固有 ID)
+    OTA_INFO = 0x0C           # OTA ファイル情報 (サイズ・パケット数)
+    OTA_ING = 0x0D            # OTA 転送 (データ領域2 = パケット番号)
+    OTA_END = 0x0E            # OTA 完了
     READ_PARAM = 0x11         # 単一パラメータ読出
     WRITE_PARAM = 0x12        # 単一パラメータ書込 (電源断で消失)
+    PARA_STR_INFO = 0x13      # 文字列パラメータ情報 (仕様未公開のため未使用)
     FAULT_FEEDBACK = 0x15     # 故障フィードバック
     SAVE = 0x16               # パラメータ保存 (0x20xx 系を不揮発化)
     SET_BAUD = 0x17           # CAN ボーレート変更 (再投入で反映)
     ACTIVE_REPORT = 0x18      # 能動送信の ON/OFF・その報告フレーム
     SET_PROTOCOL = 0x19       # プロトコル切替 (再投入で反映)
-    READ_VERSION = 0x1A       # バージョン読出
 
 
 class RunMode(IntEnum):
@@ -282,6 +286,48 @@ class Feedback:
 
 
 _MODE_NAMES = {0: "Reset", 1: "Cali", 2: "Run"}
+
+
+# --------------------------------------------------------------------------
+# ファームウェア版数の読み出し
+# --------------------------------------------------------------------------
+# 最新マニュアル (RS05 2026-07-13 / 2026-10-23 版) では「版数読取フレーム」は
+# 通信タイプ 4 (停止) の小節に置かれている。旧版の「通信タイプ 26」は誤記で、
+# 実機 (RS00/RS05/RS06) はタイプ 0x1A には応答しない。
+#
+#   要求: タイプ 4 / データ領域2 = ホスト ID / データ = 00 C4 00 00 00 00 00 00
+#   応答: タイプ 2 (フィードバックと同じ ID 形式)
+#         データ = 00 C4 56 v3 v4 v5 v6 xx   (v3〜v6 が版数、上位から)
+#
+# 実機 RS05 の実測: 020001FD#00 C4 56 00 00 03 13 07  -> 0.0.3.19
+#
+# 応答がタイプ 2 なので、フィードバックとして復号すると角度などがでたらめな
+# 値になる。受信側は is_version_frame() で必ず先に振り分けること。
+
+VERSION_REQUEST = bytes([0x00, 0xC4, 0, 0, 0, 0, 0, 0])
+VERSION_SIGNATURE = bytes([0x00, 0xC4, 0x56])
+
+
+def is_version_frame(frame: "CanFrame") -> bool:
+    return (frame.comm_type == CommType.FEEDBACK
+            and len(frame.data) >= 7
+            and frame.data[:3] == VERSION_SIGNATURE)
+
+
+def decode_version(frame: "CanFrame") -> dict:
+    """版数応答フレームを {'version': 'a.b.c.d', ...} に変換する。"""
+    if not is_version_frame(frame):
+        raise ValueError("版数応答フレームではありません")
+    parts = list(frame.data[3:7])
+    return {
+        "motor_id": frame.motor_id,
+        "version": ".".join(str(b) for b in parts),
+        "parts": parts,
+        # Byte7 はマニュアルに記載がない。機種コード等の可能性があるが未確認のため
+        # 解釈せずに生値で残す (実機 RS05 では 0x07)。
+        "byte7": frame.data[7] if len(frame.data) >= 8 else None,
+        "raw": frame.data.hex().upper(),
+    }
 
 
 def decode_feedback(frame: CanFrame, p_min: float, p_max: float,

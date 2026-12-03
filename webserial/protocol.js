@@ -14,27 +14,63 @@ export const DEFAULT_HOST_ID = 0xfd;
 export const CommType = {
   GET_DEVICE_ID: 0x00,
   MOTION_CONTROL: 0x01,
-  FEEDBACK: 0x02,
+  FEEDBACK: 0x02,        // 版数応答もこの形式で返る
   ENABLE: 0x03,
-  STOP: 0x04,
+  STOP: 0x04,            // Byte0=1 で故障クリア / Byte0-1 = 00 C4 で版数読出
   SET_ZERO: 0x06,
   SET_CAN_ID: 0x07,
+  OTA_START: 0x0b,       // データ = 64bit MCU 固有 ID
+  OTA_INFO: 0x0c,        // サイズ(LE32) + パケット数(LE32)
+  OTA_ING: 0x0d,         // データ領域2 = パケット番号
+  OTA_END: 0x0e,
   READ_PARAM: 0x11,
   WRITE_PARAM: 0x12,
+  PARA_STR_INFO: 0x13,   // 文字列パラメータ (仕様未公開のため未使用)
   FAULT_FEEDBACK: 0x15,
   SAVE: 0x16,
   SET_BAUD: 0x17,
   ACTIVE_REPORT: 0x18,
   SET_PROTOCOL: 0x19,
-  READ_VERSION: 0x1a,
 };
 
 export const COMM_NAMES = {
   0x00: 'デバイスID', 0x01: '運動制御', 0x02: 'フィードバック', 0x03: '運転許可',
-  0x04: '停止', 0x06: '原点設定', 0x07: 'CAN_ID変更', 0x11: 'パラメータ読出',
-  0x12: 'パラメータ書込', 0x15: '故障通知', 0x16: '保存', 0x17: 'ボーレート変更',
-  0x18: '能動送信', 0x19: 'プロトコル変更', 0x1a: 'バージョン',
+  0x04: '停止/版数', 0x06: '原点設定', 0x07: 'CAN_ID変更',
+  0x0b: 'OTA開始', 0x0c: 'OTA情報', 0x0d: 'OTA転送', 0x0e: 'OTA完了',
+  0x11: 'パラメータ読出', 0x12: 'パラメータ書込', 0x13: '文字列パラメータ',
+  0x15: '故障通知', 0x16: '保存', 0x17: 'ボーレート変更',
+  0x18: '能動送信', 0x19: 'プロトコル変更',
 };
+
+// --------------------------------------------------------------------------
+// ファームウェア版数の読み出し (backend/protocol.py と同じ)
+// 最新マニュアルでは「版数読取フレーム」は通信タイプ 4 (停止) の小節にある。
+// 旧版の「通信タイプ 26」は誤記で、実機はタイプ 0x1A に応答しない。
+//   要求: タイプ 4 / データ = 00 C4 00 00 00 00 00 00
+//   応答: タイプ 2 形式 / データ = 00 C4 56 v3 v4 v5 v6 xx
+// 実機 RS05: 020001FD#00 C4 56 00 00 03 13 07 -> 0.0.3.19
+// 応答がタイプ 2 なので、受信側は isVersionFrame() で先に振り分けること。
+// --------------------------------------------------------------------------
+
+export const VERSION_REQUEST = Uint8Array.of(0x00, 0xc4, 0, 0, 0, 0, 0, 0);
+
+export function isVersionFrame(frame) {
+  return frame.commType === 0x02 && frame.data.length >= 7
+    && frame.data[0] === 0x00 && frame.data[1] === 0xc4 && frame.data[2] === 0x56;
+}
+
+export function decodeVersion(frame) {
+  if (!isVersionFrame(frame)) throw new Error('版数応答フレームではありません');
+  const parts = Array.from(frame.data.slice(3, 7));
+  return {
+    motorId: frame.motorId,
+    version: parts.join('.'),
+    parts,
+    // Byte7 はマニュアルに記載がないため解釈せずに残す (実機 RS05 では 0x07)
+    byte7: frame.data.length >= 8 ? frame.data[7] : null,
+    raw: hex(frame.data).replace(/ /g, ''),
+  };
+}
 
 // フィードバックフレーム bit21-16 の故障ビット (LSB = bit16)
 export const FEEDBACK_FAULT_BITS = [

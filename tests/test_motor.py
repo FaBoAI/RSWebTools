@@ -188,12 +188,14 @@ def test_protocol_codes(client):
 
 
 def test_read_version_request(client):
+    """版数読出はマニュアル最新版どおり「通信タイプ 4 + 00 C4」。応答はタイプ 2 形式。"""
     client.transport.responder = lambda req: CanFrame(
-        pack_ext_id(CommType.READ_VERSION, 1, 0xFD),
-        bytes([0x00, 0xC4, 0x56, 1, 2, 3, 4, 0]))
+        pack_ext_id(CommType.FEEDBACK, 1, 0xFD), bytes([0x00, 0xC4, 0x56, 0, 0, 3, 19, 7]))
     v = client.read_version(1)
-    assert client.transport.last.data[:2] == bytes([0x00, 0xC4])
-    assert v["version"] == "1.2.3.4"
+    sent = client.transport.last
+    assert unpack_ext_id(sent.ext_id)[0] == CommType.STOP
+    assert sent.data == bytes([0x00, 0xC4, 0, 0, 0, 0, 0, 0])
+    assert v["version"] == "0.0.3.19"
 
 
 def test_read_all_reports_per_param_errors(client):
@@ -283,3 +285,24 @@ def test_normal_commands_still_require_matching_host(client):
         struct.pack(">HHHH", 0, 0, 0, 250))
     with pytest.raises(NoResponse):
         client.enable(1)
+
+
+def test_list_serial_ports_recognizes_wch_driver_by_name(monkeypatch):
+    """WCH 公式ドライバのポートは VID/PID が取れなくても USB-CAN 候補として先頭に並ぶ。"""
+    from types import SimpleNamespace
+
+    from backend import transport
+
+    fake = [
+        SimpleNamespace(device="/dev/cu.Bluetooth-Incoming-Port", vid=None, pid=None,
+                        description="n/a", manufacturer=None),
+        SimpleNamespace(device="/dev/cu.wchusbserial10", vid=None, pid=None,
+                        description="n/a", manufacturer=None),
+        SimpleNamespace(device="/dev/cu.usbserial-110", vid=0x1A86, pid=0x7523,
+                        description="USB Serial", manufacturer=None),
+    ]
+    monkeypatch.setattr(transport.list_ports, "comports", lambda: fake)
+    ports = transport.list_serial_ports()
+    assert [p["device"] for p in ports[:2]] == ["/dev/cu.usbserial-110", "/dev/cu.wchusbserial10"]
+    assert ports[1]["likely_adapter"] is True
+    assert ports[-1]["likely_adapter"] is False

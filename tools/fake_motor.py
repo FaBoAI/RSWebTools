@@ -7,11 +7,20 @@ USB-CAN アダプタの AT シリアルプロトコルを話し、私有プロ�
 
   python tools/fake_motor.py            # CAN_ID 1 のモータを 1 台
   python tools/fake_motor.py --ids 1,5  # 複数台
+
+ファームウェア更新 (OTA) の検証用に、版数読出とブートローダの模型も持つ。
+  --version 0.0.3.19   起動時の版数
+  --ota-drop 0.01      転送パケットの ACK を確率的に返さない (ACK 欠落)
+  --ota-nack 0.01      確率的に再送を要求する (受信エラー)
+書き込んだイメージに b"RSVER" + 4 バイトが含まれていればそれを新しい版数とし、
+含まれていなければ版数の末尾を 1 つ進める。
 """
 import argparse
 import math
 import os
 import pty
+import random
+import select
 import struct
 import sys
 import time
@@ -57,8 +66,14 @@ DEFAULTS = {
 
 
 class FakeMotor:
-    def __init__(self, motor_id: int, model: str = "RS00"):
+    def __init__(self, motor_id: int, model: str = "RS00", version: str = "0.0.3.19",
+                 ota_drop: float = 0.0, ota_nack: float = 0.0):
         self.id = motor_id
+        self.version = [int(x) for x in version.split(".")]
+        self.ota_drop = ota_drop
+        self.ota_nack = ota_nack
+        self.ota = None              # OTA 中の状態 (dict)
+        self.offline_until = 0.0     # 書き込み後の再起動中は応答しない
         self.model = get_profile(model).key
         self.profile = get_profile(model)
         self.params = dict(DEFAULTS)
@@ -133,6 +148,21 @@ class FakeMotor:
         host = data2 & 0xFF
         if target != self.id:
             return []
+        if time.time() < self.offline_until:
+            return []                # 書き込み後の再起動中
+        if comm_type in (CommType.OTA_START, CommType.OTA_INFO, CommType.OTA_ING, CommType.OTA_END):
+            return self._handle_ota(comm_type, data2, host, data)
+        if self.ota is not None:
+            # ブートローダ中は通常のコマンドに応答しない。ただしデバイス ID 要求には応える
+            # (OTA 開始フレームに MCU 固有 ID が要るため、やり直しにはこれが必須)。
+            if comm_type == CommType.GET_DEVICE_ID:
+                return [(pack_ext_id(0, 0xFE00 | self.id, host), self.uid)]
+            return []
+
+        # 版数読出 (マニュアル最新版: タイプ 4 + 00 C4 → タイプ 2 形式で応答)
+        if comm_type == CommType.STOP and data[:2] == bytes([0x00, 0xC4]):
+            ext = pack_ext_id(CommType.FEEDBACK, self.id, host) | ((self.mode & 3) << 22)
+            return [(ext, bytes([0x00, 0xC4, 0x56, *self.version, 0x07]))]
 
         if comm_type == CommType.GET_DEVICE_ID:
             return [(pack_ext_id(0, 0xFE00 | self.id, host), self.uid)]
@@ -193,10 +223,58 @@ class FakeMotor:
             print(f"  [motor {self.id}] 能動送信 {'ON' if self.reporting else 'OFF'}")
             return []
 
-        if comm_type == CommType.READ_VERSION:
-            payload = bytes([0x00, 0xC4, 0x56, 1, 0, 3, 7, 0])
-            return [(pack_ext_id(CommType.READ_VERSION, self.id, host), payload)]
+        return []
 
+    # -- OTA ブートローダの模型 (公式資料どおりの ACK を返す) -------------
+    def _ota_ack(self, mode, ok=True, data=bytes(8)):
+        result = 0x00 if ok else 0x0F
+        host = self.ota["host"] if self.ota else 0xFD
+        return [(pack_ext_id(mode, (result << 8) | self.id, host), data)]
+
+    def _handle_ota(self, mode, data2, host, data):
+        if mode == CommType.OTA_START:
+            if data != self.uid:
+                return self._ota_ack(mode, ok=False)
+            self.ota = {"host": host, "size": None, "packets": None, "expected": 0, "store": {}}
+            self.mode = 0
+            print(f"  [motor {self.id}] OTA モードへ移行", flush=True)
+            return self._ota_ack(mode)
+        if self.ota is None:
+            return []
+        o = self.ota
+        if mode == CommType.OTA_INFO:
+            o["size"] = int.from_bytes(data[0:4], "little")
+            o["packets"] = int.from_bytes(data[4:8], "little")
+            print(f"  [motor {self.id}] OTA 情報: {o['size']} バイト / {o['packets']} パケット", flush=True)
+            return self._ota_ack(mode)
+        if mode == CommType.OTA_ING and o["packets"] is not None:
+            index = data2
+            resend = lambda: self._ota_ack(mode, ok=False,
+                                           data=o["expected"].to_bytes(2, "little") + bytes(6))
+            if index != o["expected"]:
+                return resend()
+            if random.random() < self.ota_nack:
+                return resend()              # 受信エラーを模擬
+            o["store"][index] = bytes(data)
+            o["expected"] += 1
+            if random.random() < self.ota_drop:
+                return []                    # ACK 欠落を模擬
+            return self._ota_ack(mode)
+        if mode == CommType.OTA_END and o["packets"] is not None:
+            missing = [i for i in range(o["packets"]) if i not in o["store"]]
+            if missing:
+                o["expected"] = missing[0]
+                return self._ota_ack(mode, ok=False, data=missing[0].to_bytes(4, "little") + bytes(4))
+            image = b"".join(o["store"][i] for i in range(o["packets"]))[:o["size"]]
+            marker = image.find(b"RSVER")
+            if marker >= 0 and marker + 9 <= len(image):
+                self.version = list(image[marker + 5:marker + 9])
+            else:
+                self.version[-1] = (self.version[-1] + 1) & 0xFF
+            self.ota = None
+            self.offline_until = time.time() + 1.5      # 再起動を模擬
+            print(f"  [motor {self.id}] 書き込み完了 → 版数 {'.'.join(map(str, self.version))} で再起動", flush=True)
+            return self._ota_ack(mode)
         return []
 
     def _read(self, index):
@@ -220,6 +298,9 @@ def main():
                     help="カンマ区切りの CAN_ID。機種を混在させる場合は "
                          "'1:RS00,5:RS06' のように ID:機種 で指定する")
     ap.add_argument("--model", default="RS00", help="機種を省略した ID に使う既定機種")
+    ap.add_argument("--version", default="0.0.3.19", help="起動時のファームウェア版数")
+    ap.add_argument("--ota-drop", type=float, default=0.0, help="OTA 転送の ACK を返さない確率")
+    ap.add_argument("--ota-nack", type=float, default=0.0, help="OTA 転送で再送を要求する確率")
     args = ap.parse_args()
 
     motors = []
@@ -229,14 +310,15 @@ def main():
             mid, model = spec.split(":", 1)
         else:
             mid, model = spec, args.model
-        motors.append(FakeMotor(int(mid), model.strip()))
+        motors.append(FakeMotor(int(mid), model.strip(), args.version,
+                                args.ota_drop, args.ota_nack))
     master, slave = pty.openpty()
     os.set_blocking(master, False)
     name = os.ttyname(slave)
 
     print("仮想 RobStride を起動しました")
     for m in motors:
-        print(f"  CAN_ID {m.id}: {m.model} "
+        print(f"  CAN_ID {m.id}: {m.model} 版数 {'.'.join(map(str, m.version))} "
               f"(トルク上限 {m.profile.t_max}Nm / 速度 ±{m.profile.v_max}rad/s)")
     print(f"  ポート: {name}")
     print(f"\nWeb UI のシリアルポート欄に上のパスを入力して接続してください。")
@@ -253,12 +335,15 @@ def main():
             for m in motors:
                 m.step(dt)
 
-            try:
-                chunk = os.read(master, 4096)
-            except BlockingIOError:
-                chunk = b""
-            except OSError:
-                break
+            ready, _, _ = select.select([master], [], [], 0.002)
+            chunk = b""
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError:
+                    break
 
             out = []
             if chunk:
@@ -275,8 +360,6 @@ def main():
 
             for ext_id, data in out:
                 os.write(master, encode_frame(ext_id, data))
-
-            time.sleep(0.002)
     except KeyboardInterrupt:
         print("\n終了しました")
 
